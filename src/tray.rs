@@ -1,7 +1,31 @@
+use std::path::Path;
+use std::process::Command;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::Arc;
 
 static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
+
+pub fn open_companion_ui(port: u16) {
+    let url = format!("{}://127.0.0.1:{}/addin/ui/companion.html", "http", port);
+    let app_arg = format!("--app={}", url);
+    let candidates = [
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+    ];
+    for bin in &candidates {
+        if Path::new(bin).is_file() {
+            if Command::new(bin)
+                .args([app_arg.as_str(), "--window-size=460,780"])
+                .spawn()
+                .is_ok()
+            {
+                return;
+            }
+        }
+    }
+    let _ = Command::new("cmd").args(["/c", "start", "", &url]).spawn();
+}
 
 #[cfg(windows)]
 pub fn remove_tray_icon() {
@@ -76,11 +100,18 @@ pub fn is_wps_running() -> bool {
 }
 
 #[cfg(windows)]
-pub fn spawn_tray(on_unload: Arc<dyn Fn() + Send + Sync>, on_exit: Arc<dyn Fn() + Send + Sync>) {
+pub fn spawn_tray(
+    on_open_ui: Arc<dyn Fn() + Send + Sync>,
+    on_unload: Arc<dyn Fn() + Send + Sync>,
+    on_exit: Arc<dyn Fn() + Send + Sync>,
+) {
     use std::sync::OnceLock;
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_NOREPEAT,
+    };
     use windows::Win32::UI::Shell::{
         Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
     };
@@ -89,15 +120,20 @@ pub fn spawn_tray(on_unload: Arc<dyn Fn() + Send + Sync>, on_exit: Arc<dyn Fn() 
         DispatchMessageW, GetCursorPos, GetMessageW, LoadIconW, PostQuitMessage, RegisterClassW,
         SetForegroundWindow, TrackPopupMenu, TranslateMessage, CW_USEDEFAULT, IDI_APPLICATION,
         MF_STRING, MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WINDOW_EX_STYLE, WM_APP, WM_COMMAND,
-        WM_DESTROY, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPED,
+        WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPED,
     };
 
     const WM_TRAY: u32 = WM_APP + 1;
+    const HOTKEY_COMPANION: i32 = 1;
+    const VK_K: u32 = 0x4B;
+    const CMD_OPEN_UI: usize = 1000;
     const CMD_UNLOAD: usize = 1001;
     const CMD_EXIT: usize = 1002;
 
+    static OPEN_UI_CB: OnceLock<Arc<dyn Fn() + Send + Sync>> = OnceLock::new();
     static UNLOAD_CB: OnceLock<Arc<dyn Fn() + Send + Sync>> = OnceLock::new();
     static EXIT_CB: OnceLock<Arc<dyn Fn() + Send + Sync>> = OnceLock::new();
+    let _ = OPEN_UI_CB.set(on_open_ui);
     let _ = UNLOAD_CB.set(on_unload);
     let _ = EXIT_CB.set(on_exit);
 
@@ -112,11 +148,28 @@ pub fn spawn_tray(on_unload: Arc<dyn Fn() + Send + Sync>, on_exit: Arc<dyn Fn() 
         lparam: LPARAM,
     ) -> LRESULT {
         match msg {
+            WM_HOTKEY => {
+                if wparam.0 as i32 == HOTKEY_COMPANION {
+                    if let Some(cb) = OPEN_UI_CB.get() {
+                        let c = Arc::clone(cb);
+                        std::thread::spawn(move || c());
+                    }
+                }
+                LRESULT(0)
+            }
             WM_TRAY => {
-                if lparam.0 as u32 == WM_RBUTTONUP {
+                let ev = lparam.0 as u32;
+                if ev == WM_LBUTTONDBLCLK {
+                    if let Some(cb) = OPEN_UI_CB.get() {
+                        let c = Arc::clone(cb);
+                        std::thread::spawn(move || c());
+                    }
+                } else if ev == WM_RBUTTONUP {
                     if let Ok(menu) = CreatePopupMenu() {
+                        let lbl_ui = to_wide("打开 Office AI 伴生浮窗 (Alt+K)");
                         let lbl_unload = to_wide("释放本地显存 (Unload GPU)");
                         let lbl_exit = to_wide("退出 wps-ai-kit");
+                        let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_UI, PCWSTR(lbl_ui.as_ptr()));
                         let _ = AppendMenuW(menu, MF_STRING, CMD_UNLOAD, PCWSTR(lbl_unload.as_ptr()));
                         let _ = AppendMenuW(menu, MF_STRING, CMD_EXIT, PCWSTR(lbl_exit.as_ptr()));
                         let mut pt = POINT::default();
@@ -138,12 +191,18 @@ pub fn spawn_tray(on_unload: Arc<dyn Fn() + Send + Sync>, on_exit: Arc<dyn Fn() 
             }
             WM_COMMAND => {
                 let id = wparam.0 & 0xFFFF;
-                if id == CMD_UNLOAD {
+                if id == CMD_OPEN_UI {
+                    if let Some(cb) = OPEN_UI_CB.get() {
+                        let c = Arc::clone(cb);
+                        std::thread::spawn(move || c());
+                    }
+                } else if id == CMD_UNLOAD {
                     if let Some(cb) = UNLOAD_CB.get() {
                         let c = Arc::clone(cb);
                         std::thread::spawn(move || c());
                     }
                 } else if id == CMD_EXIT {
+                    let _ = UnregisterHotKey(hwnd, HOTKEY_COMPANION);
                     let nid = NOTIFYICONDATAW {
                         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
                         hWnd: hwnd,
@@ -159,6 +218,7 @@ pub fn spawn_tray(on_unload: Arc<dyn Fn() + Send + Sync>, on_exit: Arc<dyn Fn() 
                 LRESULT(0)
             }
             WM_DESTROY => {
+                let _ = UnregisterHotKey(hwnd, HOTKEY_COMPANION);
                 PostQuitMessage(0);
                 LRESULT(0)
             }
@@ -199,9 +259,10 @@ pub fn spawn_tray(on_unload: Arc<dyn Fn() + Send + Sync>, on_exit: Arc<dyn Fn() 
         };
 
         TRAY_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
+        let _ = RegisterHotKey(hwnd, HOTKEY_COMPANION, MOD_ALT | MOD_NOREPEAT, VK_K);
 
         let mut tip = [0u16; 128];
-        let tip_w = to_wide("wps-ai-kit v3.2 (WPS + Microsoft Office)");
+        let tip_w = to_wide("wps-ai-kit v3.3 (WPS + Office 伴生浮窗 Alt+K)");
         let copy_len = tip_w.len().min(127);
         tip[..copy_len].copy_from_slice(&tip_w[..copy_len]);
 
@@ -224,4 +285,12 @@ pub fn spawn_tray(on_unload: Arc<dyn Fn() + Send + Sync>, on_exit: Arc<dyn Fn() 
             DispatchMessageW(&msg);
         }
     });
+}
+
+#[cfg(not(windows))]
+pub fn spawn_tray(
+    _on_open_ui: Arc<dyn Fn() + Send + Sync>,
+    _on_unload: Arc<dyn Fn() + Send + Sync>,
+    _on_exit: Arc<dyn Fn() + Send + Sync>,
+) {
 }

@@ -4,6 +4,7 @@ mod ai;
 mod audit;
 mod config;
 mod ocr;
+mod office_com;
 mod presets;
 mod privacy;
 mod purify;
@@ -604,6 +605,77 @@ fn handle_request(mut req: Request, state: Arc<AppState>) {
             add_cors_headers(&mut resp, &origin);
             let _ = req.respond(resp);
         }
+        (Method::Get, "/office/status") => {
+            respond_json(req, &origin, 200, office_com::office_status());
+        }
+        (Method::Post, "/office/replace") => {
+            let body = match read_json_body(&mut req) {
+                Ok(v) => v,
+                Err(e) => {
+                    respond_json(req, &origin, 400, json!({ "error": e }));
+                    return;
+                }
+            };
+            let text = body["text"].as_str().unwrap_or("");
+            let track = body["trackChanges"].as_bool().unwrap_or(true);
+            match office_com::office_replace(text, track) {
+                Ok(v) => respond_json(req, &origin, 200, v),
+                Err(e) => respond_json(req, &origin, 500, json!({ "error": e })),
+            }
+        }
+        (Method::Post, "/office/comments") => {
+            let body = match read_json_body(&mut req) {
+                Ok(v) => v,
+                Err(e) => {
+                    respond_json(req, &origin, 400, json!({ "error": e }));
+                    return;
+                }
+            };
+            let empty = Vec::new();
+            let items = body["comments"].as_array().unwrap_or(&empty);
+            match office_com::office_add_comments(items) {
+                Ok(v) => respond_json(req, &origin, 200, v),
+                Err(e) => respond_json(req, &origin, 500, json!({ "error": e })),
+            }
+        }
+        (Method::Post, "/office/audit") => match office_com::office_audit_active_word() {
+            Ok(v) => respond_json(req, &origin, 200, v),
+            Err(e) => respond_json(req, &origin, 500, json!({ "error": e })),
+        },
+        (Method::Post, "/office/table") => {
+            let body = match read_json_body(&mut req) {
+                Ok(v) => v,
+                Err(e) => {
+                    respond_json(req, &origin, 400, json!({ "error": e }));
+                    return;
+                }
+            };
+            let idx = body["tableIndex"].as_i64().unwrap_or(1) as i32;
+            match office_com::office_read_table(idx) {
+                Ok(v) => respond_json(req, &origin, 200, v),
+                Err(e) => respond_json(req, &origin, 500, json!({ "error": e })),
+            }
+        }
+        (Method::Post, "/office/excel/formula") => {
+            let body = match read_json_body(&mut req) {
+                Ok(v) => v,
+                Err(e) => {
+                    respond_json(req, &origin, 400, json!({ "error": e }));
+                    return;
+                }
+            };
+            let cell = body["cell"].as_str().unwrap_or("");
+            let formula = body["formula"].as_str().unwrap_or("");
+            match office_com::office_excel_set_formula(cell, formula) {
+                Ok(v) => respond_json(req, &origin, 200, v),
+                Err(e) => respond_json(req, &origin, 500, json!({ "error": e })),
+            }
+        }
+        (Method::Post, "/office/open-ui") => {
+            let c = load_config(&state.root_dir);
+            tray::open_companion_ui(c.port);
+            respond_json(req, &origin, 200, json!({ "ok": true }));
+        }
         _ => respond_json(req, &origin, 404, json!({ "error": "unknown endpoint" })),
     }
 }
@@ -645,11 +717,15 @@ fn main() {
         ws: Mutex::new(WorkspaceState::default()),
     });
 
-    // Native Win32 system tray icon + right-click menu
+    // Native Win32 system tray icon + right-click menu + Alt+K companion hotkey
     {
         let st_u = Arc::clone(&state);
         let st_e = Arc::clone(&state);
+        let ui_port = cfg.port;
         tray::spawn_tray(
+            Arc::new(move || {
+                tray::open_companion_ui(ui_port);
+            }),
             Arc::new(move || {
                 let c = load_config(&st_u.root_dir);
                 stop_llama(&st_u.llama, c.local.llama_port);
