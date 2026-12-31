@@ -613,3 +613,62 @@ pub fn test_ai_connection(root: &Path, llama: &Mutex<LlamaState>) -> Result<Valu
         "reply": res["text"]
     }))
 }
+
+#[derive(Debug, Deserialize)]
+pub struct AgentTurnReq {
+    pub messages: Vec<Value>,
+    #[serde(default)]
+    pub tools: Vec<Value>,
+    #[serde(default)]
+    pub temperature: Option<f32>,
+    #[serde(default)]
+    pub max_tokens: Option<u32>,
+}
+
+pub fn run_agent_turn(
+    root: &Path,
+    llama: &Mutex<LlamaState>,
+    req: &AgentTurnReq,
+) -> Result<Value, String> {
+    let cfg = load_config(root);
+    let (url, auth, model, backend) = resolve_endpoint(root, llama, &cfg, false, "review")?;
+    let mut body = json!({
+        "model": model,
+        "messages": req.messages,
+        "temperature": req.temperature.unwrap_or(0.2),
+        "max_tokens": req.max_tokens.unwrap_or(2048),
+        "stream": false
+    });
+    if !req.tools.is_empty() {
+        body["tools"] = Value::Array(req.tools.clone());
+        body["tool_choice"] = json!("auto");
+    }
+
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(180))
+        .build();
+    let mut r = agent.post(&url).set("Content-Type", "application/json");
+    if let Some(a) = auth {
+        r = r.set("Authorization", &a);
+    }
+    let resp = r
+        .send_json(body)
+        .map_err(|e| format!("Agent 模型请求失败: {}", e))?;
+    if backend.starts_with("local:") {
+        llama.lock().unwrap().last_used = now_secs();
+    }
+    let j: Value = resp.into_json().map_err(|e| format!("Agent 响应解析失败: {}", e))?;
+    let choice = &j["choices"][0];
+    let msg = choice["message"].clone();
+    let content = msg["content"].as_str().unwrap_or("").to_string();
+    let tool_calls = msg["tool_calls"].as_array().cloned().unwrap_or_default();
+    let finish_reason = choice["finish_reason"].as_str().unwrap_or("").to_string();
+    Ok(json!({
+        "ok": true,
+        "backend": backend,
+        "message": msg,
+        "content": content,
+        "tool_calls": tool_calls,
+        "finish_reason": finish_reason
+    }))
+}

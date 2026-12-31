@@ -140,13 +140,24 @@
     if (!target || !resultText) return;
     var doc = window.Application && window.Application.ActiveDocument;
     if (!doc) return;
+    if (window.DocGuard && window.DocGuard.safeWriterReplace) {
+      var res = window.DocGuard.safeWriterReplace(target, resultText, track, '原地改写');
+      if (!res.ok) {
+        $('st').textContent = res.reason + '（请点击上方文本手动复制）';
+        return;
+      }
+      var out = target.inTable ? resultText.replace(/[\r\n]+$/, '') : resultText;
+      applyStyleDna(doc.Range(target.start, target.start + out.length), target.dna);
+      window.close();
+      return;
+    }
     var prev = false;
     if (track) { try { prev = !!doc.TrackRevisions; doc.TrackRevisions = true; } catch (e) {} }
     try {
-      var out = target.inTable ? resultText.replace(/[\r\n]+$/, '') : resultText;
+      var out2 = target.inTable ? resultText.replace(/[\r\n]+$/, '') : resultText;
       var rng = doc.Range(target.start, target.end);
-      rng.Text = out;
-      applyStyleDna(doc.Range(target.start, target.start + out.length), target.dna);
+      rng.Text = out2;
+      applyStyleDna(doc.Range(target.start, target.start + out2.length), target.dna);
     } finally {
       if (track) { try { doc.TrackRevisions = prev; } catch (e) {} }
     }

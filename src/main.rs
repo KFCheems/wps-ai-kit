@@ -11,7 +11,7 @@ mod rag;
 mod tray;
 mod workspace;
 
-use ai::{llama_health, now_secs, run_ai_stream, run_ai_sync, run_vision, stop_llama, test_ai_connection, AiReq, LlamaState};
+use ai::{llama_health, now_secs, run_agent_turn, run_ai_stream, run_ai_sync, run_vision, stop_llama, test_ai_connection, AgentTurnReq, AiReq, LlamaState};
 use audit::{run_deterministic_audit, AuditReq};
 use base64::Engine;
 use config::{load_config, save_config, AppConfig};
@@ -470,6 +470,26 @@ fn handle_request(mut req: Request, state: Arc<AppState>) {
             let word_text = body["text"].as_str().unwrap_or("");
             let g = state.ws.lock().unwrap();
             respond_json(req, &origin, 200, cross_check_excel_to_word(&g, word_text));
+        }
+        (Method::Post, "/agent/turn") => {
+            let body = match read_json_body(&mut req) {
+                Ok(v) => v,
+                Err(e) => {
+                    respond_json(req, &origin, 400, json!({ "error": e }));
+                    return;
+                }
+            };
+            let agent_req: AgentTurnReq = match serde_json::from_value(body) {
+                Ok(r) => r,
+                Err(e) => {
+                    respond_json(req, &origin, 400, json!({ "error": format!("Agent 参数错误: {}", e) }));
+                    return;
+                }
+            };
+            match run_agent_turn(&state.root_dir, &state.llama, &agent_req) {
+                Ok(v) => respond_json(req, &origin, 200, v),
+                Err(e) => respond_json(req, &origin, 500, json!({ "error": e })),
+            }
         }
         (Method::Post, "/ai") => {
             let body = match read_json_body(&mut req) {

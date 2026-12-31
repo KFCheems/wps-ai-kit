@@ -3,26 +3,28 @@
     <tabs>
       <tab id="tabWpsAiKit" label="WPS AI Kit">
         <group id="grpPanel" label="工作台">
-          <button id="btnInline" label="原地浮窗" size="large" onAction="OnOpenInline" getImage="GetImage"/>
-          <button id="btnOpenPane" label="AI 侧边栏" size="large" onAction="OnOpenTaskPane" getImage="GetImage"/>
+          <button id="btnInline" label="原地浮窗" size="large" image="images/inline.png" getImage="GetImage" getVisible="OnGetVisible" onAction="OnOpenInline"/>
+          <button id="btnOpenPane" label="AI 侧边栏" size="large" image="images/pane.png" getImage="GetImage" getVisible="OnGetVisible" onAction="OnOpenTaskPane"/>
+          <button id="btnAgent" label="AI 智能体" size="large" image="images/agent.png" getImage="GetImage" getVisible="OnGetVisible" onAction="OnOpenAgent"/>
         </group>
-        <group id="grpWriter" label="选中直改">
-          <button id="btnTrackPolish" label="修订润色" size="large" onAction="OnTrackPolish" getImage="GetImage"/>
-          <button id="btnTrackShorten" label="精简压缩" size="large" onAction="OnTrackShorten" getImage="GetImage"/>
-          <button id="btnReview" label="审阅批注" size="large" onAction="OnReviewComments" getImage="GetImage"/>
-          <button id="btnTranslate" label="一键翻译" size="large" onAction="OnQuickTranslate" getImage="GetImage"/>
+        <group id="grpWriter" label="选中直改 / 体检" getVisible="OnGetVisible">
+          <button id="btnTrackPolish" label="修订润色" size="large" image="images/polish.png" getImage="GetImage" getVisible="OnGetVisible" onAction="OnTrackPolish"/>
+          <button id="btnTrackShorten" label="精简压缩" size="large" image="images/shorten.png" getImage="GetImage" getVisible="OnGetVisible" onAction="OnTrackShorten"/>
+          <button id="btnReview" label="审阅批注" size="large" image="images/review.png" getImage="GetImage" getVisible="OnGetVisible" onAction="OnReviewComments"/>
+          <button id="btnAudit" label="文档体检" size="large" image="images/audit.png" getImage="GetImage" getVisible="OnGetVisible" onAction="OnAuditDoc"/>
+          <button id="btnTranslate" label="一键翻译" size="large" image="images/translate.png" getImage="GetImage" getVisible="OnGetVisible" onAction="OnQuickTranslate"/>
         </group>
-        <group id="grpSuite" label="表格 / 演示">
-          <button id="btnEtClean" label="表格公式" size="large" onAction="OnQuickEtTable" getImage="GetImage"/>
-          <button id="btnWppNotes" label="PPT 演讲稿" size="large" onAction="OnQuickWppNotes" getImage="GetImage"/>
+        <group id="grpSuite" label="表格 / 演示" getVisible="OnGetVisible">
+          <button id="btnEtClean" label="表格公式" size="large" image="images/et.png" getImage="GetImage" getVisible="OnGetVisible" onAction="OnQuickEtTable"/>
+          <button id="btnWppNotes" label="PPT 演讲稿" size="large" image="images/wpp.png" getImage="GetImage" getVisible="OnGetVisible" onAction="OnQuickWppNotes"/>
         </group>
         <group id="grpVision" label="视觉 / OCR">
-          <button id="btnClipOcr" label="剪贴板 OCR" size="large" onAction="OnClipboardOcr" getImage="GetImage"/>
-          <button id="btnVisionTable" label="截图转表格" size="large" onAction="OnVisionTable" getImage="GetImage"/>
+          <button id="btnClipOcr" label="剪贴板 OCR" size="large" image="images/ocr.png" getImage="GetImage" getVisible="OnGetVisible" onAction="OnClipboardOcr"/>
+          <button id="btnVisionTable" label="截图转表格" size="large" image="images/table.png" getImage="GetImage" getVisible="OnGetVisible" onAction="OnVisionTable"/>
         </group>
-        <group id="grpSys" label="模型 / 洁净">
-          <button id="btnPurify" label="洁净 WPS" size="large" onAction="OnPurifyWps" getImage="GetImage"/>
-          <button id="btnUnload" label="释放显存" size="large" onAction="OnUnloadModel" getImage="GetImage"/>
+        <group id="grpSys" label="洁净 / 模型">
+          <button id="btnPurify" label="洁净 WPS" size="large" image="images/purify.png" getImage="GetImage" getVisible="OnGetVisible" onAction="OnPurifyWps"/>
+          <button id="btnUnload" label="释放显存" size="large" image="images/unload.png" getImage="GetImage" getVisible="OnGetVisible" onAction="OnUnloadModel"/>
         </group>
       </tab>
     </tabs>
@@ -35,6 +37,7 @@
         <button id="ctxShorten" label="精简压缩" onAction="OnTrackShorten"/>
         <button id="ctxTranslate" label="一键翻译" onAction="OnQuickTranslate"/>
         <button id="ctxReview" label="审阅批注" onAction="OnReviewComments"/>
+        <button id="ctxAudit" label="文档体检 (0ms 硬审计)" onAction="OnAuditDoc"/>
         <button id="ctxOpenPane" label="打开 AI 侧边栏" onAction="OnOpenTaskPane"/>
       </menu>
     </contextMenu>

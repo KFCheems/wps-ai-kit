@@ -326,32 +326,51 @@
       var origRng = (tgt && tgt.start != null && tgt.end != null) ? doc.Range(tgt.start, tgt.end) : app.Selection.Range;
       dna = captureStyleDna(origRng);
     } catch (e) {}
+    var guard = (window.DocGuard && window.DocGuard.inspectWriterProtection)
+      ? window.DocGuard.inspectWriterProtection(doc)
+      : { code: -1, mode: 'none', writable: true, reason: '' };
+    if (guard.mode === 'comments_only') {
+      setStatus('aiStatus', guard.reason + '（请点击“复制”手动粘贴）', 'err');
+      return;
+    }
     var prevTrack = false;
-    if (mode === 'track') {
+    if (mode === 'track' && guard.mode !== 'revisions_only') {
       try { prevTrack = !!doc.TrackRevisions; doc.TrackRevisions = true; } catch (e) {}
     }
     try {
-      var out = (tgt && tgt.inTable) ? String(text || '').replace(/[\r\n]+$/, '') : String(text || '');
-      if (mode === 'insert') {
-        if (tgt && tgt.end != null) {
-          var insRng = doc.Range(tgt.end, tgt.end);
-          insRng.InsertAfter('\n' + out);
-        } else {
-          doc.Content.InsertAfter('\n' + out);
+      var doWrite = function () {
+        var out = (tgt && tgt.inTable) ? String(text || '').replace(/[\r\n]+$/, '') : String(text || '');
+        if (mode === 'insert') {
+          if (tgt && tgt.end != null) {
+            var insRng = doc.Range(tgt.end, tgt.end);
+            insRng.InsertAfter('\n' + out);
+          } else {
+            doc.Content.InsertAfter('\n' + out);
+          }
+        } else if (tgt && tgt.start != null && tgt.end != null && tgt.kind !== 'full') {
+          var rng = doc.Range(tgt.start, tgt.end);
+          rng.Text = out;
+          applyStyleDna(doc.Range(tgt.start, tgt.start + out.length), dna);
+          state.lockedTarget = { app: 'wps', kind: tgt.kind, text: out, start: tgt.start, end: tgt.start + out.length, inTable: tgt.inTable, label: tgt.label };
+        } else if (app.Selection) {
+          app.Selection.Text = out;
         }
-      } else if (tgt && tgt.start != null && tgt.end != null && tgt.kind !== 'full') {
-        var rng = doc.Range(tgt.start, tgt.end);
-        rng.Text = out;
-        applyStyleDna(doc.Range(tgt.start, tgt.start + out.length), dna);
-        state.lockedTarget = { app: 'wps', kind: tgt.kind, text: out, start: tgt.start, end: tgt.start + out.length, inTable: tgt.inTable, label: tgt.label };
-      } else if (app.Selection) {
-        app.Selection.Text = out;
+      };
+      if (window.DocGuard && window.DocGuard.withUndoRecord) {
+        window.DocGuard.withUndoRecord(mode === 'track' ? '修订写回' : '写入文档', doWrite);
+      } else {
+        doWrite();
       }
-      setStatus('aiStatus', mode === 'track' ? '已按修订模式原位写回（继承原样式）' : '已写入文档', 'ok');
+      setStatus('aiStatus', mode === 'track' ? '已按修订模式原位写回（可一次 Ctrl+Z 撤销）' : '已写入文档', 'ok');
     } catch (e) {
-      setStatus('aiStatus', '写入失败: ' + e.message, 'err');
+      var errMsg = (e && e.message) ? String(e.message) : String(e);
+      if (guard.code !== -1 || /protect|lock|read.?only|受保护|受限/i.test(errMsg)) {
+        setStatus('aiStatus', (guard.reason || '当前选区位于文档受保护区域，无法直接改写') + '（请点击“复制”手动粘贴）', 'err');
+      } else {
+        setStatus('aiStatus', '写入失败: ' + errMsg, 'err');
+      }
     } finally {
-      if (mode === 'track') {
+      if (mode === 'track' && guard.mode !== 'revisions_only') {
         try { doc.TrackRevisions = prevTrack; } catch (e) {}
       }
     }
@@ -1143,13 +1162,131 @@
     }
   };
 
+  // --- UNIT 3: NATIVE TOOL-CALLING AGENT LOOP ---
+  var agentAbort = false;
+
+  function appendAgentStep(title, detail, isErr) {
+    var box = $('agentLog');
+    if (!box) return;
+    var div = document.createElement('div');
+    div.className = 'review-item';
+    if (isErr) div.style.borderColor = '#fecaca';
+    div.innerHTML =
+      '<div class="review-quote">' + escapeHtml(title) + '</div>' +
+      '<div class="review-issue">' + escapeHtml(String(detail || '').slice(0, 260)) + '</div>';
+    box.appendChild(div);
+    box.scrollTop = box.scrollHeight;
+  }
+
+  async function runAgentLoop(goalText) {
+    var goal = String(goalText || '').trim();
+    if (!goal) { setStatus('agentStatus', '请输入智能体任务指令', 'err'); return; }
+    if (!window.WpsAgentTools) { setStatus('agentStatus', '工具注册表未加载', 'err'); return; }
+
+    agentAbort = false;
+    $('btnAgentRun').disabled = true;
+    $('btnAgentStop').style.display = '';
+    $('agentLog').innerHTML = '';
+    $('agentAnswer').value = '';
+    setStatus('agentStatus', '智能体规划中...');
+
+    var host = (window.DocGuard && window.DocGuard.detectHost) ? window.DocGuard.detectHost() : 'wps';
+    var tools = window.WpsAgentTools.getSchemasForHost(host);
+    var messages = [
+      {
+        role: 'system',
+        content: '你是运行在 WPS Office 内的原生文档智能体（当前宿主：' + host + '）。请优先调用工具获取真实文档内容再操作；涉及文字改写优先使用修订留痕模式；如工具返回文档受保护（protected=true），切勿重试强制覆盖，改为清晰告知用户并提供修改文本。'
+      },
+      { role: 'user', content: goal }
+    ];
+
+    try {
+      var maxSteps = 8;
+      for (var step = 1; step <= maxSteps; step++) {
+        if (agentAbort) { setStatus('agentStatus', '已手动停止', 'err'); break; }
+        setStatus('agentStatus', '第 ' + step + '/' + maxSteps + ' 轮推理中...');
+        var resp = await apiPost('/agent/turn', { messages: messages, tools: tools });
+        var assistantMsg = resp.message || { role: 'assistant', content: resp.content || '' };
+        messages.push(assistantMsg);
+
+        var calls = Array.isArray(resp.tool_calls) ? resp.tool_calls : [];
+        if (!calls.length) {
+          $('agentAnswer').value = resp.content || '';
+          setStatus('agentStatus', '完成（' + step + ' 轮 · ' + (resp.backend || '') + '）', 'ok');
+          break;
+        }
+
+        for (var i = 0; i < calls.length; i++) {
+          if (agentAbort) break;
+          var tc = calls[i];
+          var fnName = tc.function && tc.function.name ? tc.function.name : '';
+          var rawArgs = tc.function && tc.function.arguments ? tc.function.arguments : '{}';
+          var parsedArgs = {};
+          try { parsedArgs = typeof rawArgs === 'string' ? JSON.parse(rawArgs || '{}') : (rawArgs || {}); } catch (e) {}
+          appendAgentStep('Step ' + step + ' 调用 ' + fnName, rawArgs, false);
+          var toolRes = await window.WpsAgentTools.executeTool(fnName, parsedArgs, { apiPost: apiPost });
+          var resStr = JSON.stringify(toolRes);
+          appendAgentStep('返回 ' + fnName, resStr, !!(toolRes && (toolRes.error || toolRes.protected)));
+          messages.push({
+            role: 'tool',
+            tool_call_id: tc.id || ('call_' + step + '_' + i),
+            content: resStr.slice(0, 12000)
+          });
+        }
+        if (step === maxSteps) {
+          setStatus('agentStatus', '已达最大步数上限（' + maxSteps + ' 步）', 'err');
+        }
+      }
+    } catch (e) {
+      setStatus('agentStatus', '智能体执行失败: ' + e.message, 'err');
+    } finally {
+      $('btnAgentRun').disabled = false;
+      $('btnAgentStop').style.display = 'none';
+    }
+  }
+
+  if ($('btnAgentRun')) {
+    $('btnAgentRun').onclick = function () { runAgentLoop($('agentInput').value); };
+    $('btnAgentStop').onclick = function () { agentAbort = true; };
+    $('agentInput').addEventListener('keydown', function (e) {
+      if (e.key === 'Enter') { e.preventDefault(); runAgentLoop($('agentInput').value); }
+    });
+    document.querySelectorAll('button[data-agent-prompt]').forEach(function (btn) {
+      btn.onclick = function () {
+        var p = btn.getAttribute('data-agent-prompt');
+        $('agentInput').value = p;
+        runAgentLoop(p);
+      };
+    });
+  }
+
+  function consumePendingRibbonIntents() {
+    try {
+      var st = window.Application && window.Application.PluginStorage;
+      if (!st) return;
+      var pendingTab = st.getItem('wps_ai_kit_pending_tab');
+      if (pendingTab) {
+        st.setItem('wps_ai_kit_pending_tab', '');
+        switchTab(pendingTab);
+      }
+      var pendingRes = st.getItem('wps_ai_kit_pending_result');
+      if (pendingRes) {
+        st.setItem('wps_ai_kit_pending_result', '');
+        var obj = JSON.parse(pendingRes);
+        if (obj.result && $('aiOutput')) $('aiOutput').value = obj.result;
+        if (obj.notice) setStatus('aiStatus', obj.notice, 'err');
+      }
+    } catch (e) {}
+  }
+
   refreshHealth();
   pollSelection();
+  consumePendingRibbonIntents();
   loadPresets();
   loadRefs();
   loadWorkspaceFiles();
   loadConfig();
   refreshPurifyStatus();
-  setInterval(pollSelection, 350);
+  setInterval(function () { pollSelection(); consumePendingRibbonIntents(); }, 350);
   setInterval(refreshHealth, 8000);
 })();
