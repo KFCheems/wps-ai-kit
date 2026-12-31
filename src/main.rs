@@ -842,6 +842,14 @@ fn handle_request(mut req: Request, state: Arc<AppState>) {
                 json!({ "ok": true, "pinned": tray::is_companion_pinned(), "mode": tray::get_pin_mode_str() }),
             );
         }
+        (Method::Post, "/office/hide") => {
+            let hidden = tray::hide_companion_ui();
+            respond_json(req, &origin, 200, json!({ "ok": true, "hidden": hidden }));
+        }
+        (Method::Post, "/office/pick-file") => match tray::pick_reference_file() {
+            Ok(p) => respond_json(req, &origin, 200, json!({ "ok": true, "path": p })),
+            Err(e) => respond_json(req, &origin, 200, json!({ "ok": false, "path": "", "error": e })),
+        },
         (Method::Post, "/office/dock") => {
             let docked = tray::dock_companion_to_office();
             respond_json(req, &origin, 200, json!({ "ok": true, "docked": docked }));
@@ -936,7 +944,7 @@ fn main() {
         let ui_port = cfg.port;
         tray::spawn_tray(
             Arc::new(move || {
-                tray::open_companion_ui(ui_port);
+                tray::toggle_companion_ui(ui_port);
             }),
             Arc::new(move || {
                 let c = load_config(&st_u.root_dir);

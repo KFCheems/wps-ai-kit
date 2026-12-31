@@ -11,6 +11,7 @@ use std::os::windows::process::CommandExt;
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
+static COMPANION_HWND: AtomicIsize = AtomicIsize::new(0);
 // 0 = off, 1 = smart (topmost when Office/WPS or Companion is foreground), 2 = always
 static PIN_MODE: AtomicU8 = AtomicU8::new(1);
 
@@ -24,6 +25,35 @@ pub fn get_pin_mode_str() -> &'static str {
 
 pub fn is_companion_pinned() -> bool {
     PIN_MODE.load(Ordering::SeqCst) != 0
+}
+
+pub fn pick_reference_file() -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        let script = r#"
+Add-Type -AssemblyName System.Windows.Forms
+$dlg = New-Object System.Windows.Forms.OpenFileDialog
+$dlg.Title = '选择参考范本或标书文件'
+$dlg.Filter = '文档文件 (*.docx;*.doc;*.pdf;*.txt;*.md;*.xlsx)|*.docx;*.doc;*.pdf;*.txt;*.md;*.xlsx|所有文件 (*.*)|*.*'
+$dlg.Multiselect = $false
+if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+    [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+    Write-Output $dlg.FileName
+}
+"#;
+        let out = Command::new("powershell")
+            .args(["-NoProfile", "-STA", "-Command", script])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("无法打开文件选择框: {}", e))?;
+        let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if path.is_empty() {
+            return Err("已取消选择".into());
+        }
+        Ok(path)
+    }
+    #[cfg(not(windows))]
+    Err("Windows only".into())
 }
 
 pub fn is_autostart_enabled() -> bool {
@@ -138,16 +168,31 @@ fn is_office_exe(exe: &str) -> bool {
 #[cfg(windows)]
 pub fn find_companion_hwnd() -> Option<windows::Win32::Foundation::HWND> {
     use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
-    use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowTextW, IsWindowVisible};
+    use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowTextW, IsWindow};
+
+    let cached = COMPANION_HWND.load(Ordering::SeqCst);
+    if cached != 0 {
+        let h = HWND(cached as *mut core::ffi::c_void);
+        unsafe {
+            if IsWindow(h).as_bool() {
+                let mut buf = [0u16; 256];
+                let len = GetWindowTextW(h, &mut buf);
+                if len > 0 {
+                    let title = String::from_utf16_lossy(&buf[..len as usize]);
+                    if title.contains("Office 伴生浮窗") || title.contains("WPS AI Kit") {
+                        return Some(h);
+                    }
+                }
+            }
+        }
+        COMPANION_HWND.store(0, Ordering::SeqCst);
+    }
 
     struct SearchCtx {
         found: Option<HWND>,
     }
 
     unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        if !IsWindowVisible(hwnd).as_bool() {
-            return BOOL(1);
-        }
         let mut buf = [0u16; 256];
         let len = GetWindowTextW(hwnd, &mut buf);
         if len > 0 {
@@ -164,6 +209,9 @@ pub fn find_companion_hwnd() -> Option<windows::Win32::Foundation::HWND> {
     let mut ctx = SearchCtx { found: None };
     unsafe {
         let _ = EnumWindows(Some(enum_cb), LPARAM(&mut ctx as *mut _ as isize));
+    }
+    if let Some(h) = ctx.found {
+        COMPANION_HWND.store(h.0 as isize, Ordering::SeqCst);
     }
     ctx.found
 }
@@ -295,9 +343,9 @@ pub fn dock_companion_to_office() -> bool {
             }
         };
 
-        let width = 460;
-        let height = (rc.bottom - rc.top).clamp(560, work.bottom - work.top);
-        let mut x = rc.right - width - 8;
+        let width = 440;
+        let height = (rc.bottom - rc.top).clamp(620, work.bottom - work.top);
+        let mut x = rc.right - width - 6;
         if rc.right + width <= work.right {
             x = rc.right;
         }
@@ -319,17 +367,59 @@ pub fn dock_companion_to_office() -> bool {
     false
 }
 
+#[cfg(windows)]
+pub fn hide_companion_ui() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
+    if let Some(hwnd) = find_companion_hwnd() {
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+        return true;
+    }
+    false
+}
+
+#[cfg(not(windows))]
+pub fn hide_companion_ui() -> bool {
+    false
+}
+
+pub fn toggle_companion_ui(port: u16) {
+    #[cfg(windows)]
+    if let Some(hwnd) = find_companion_hwnd() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetForegroundWindow, IsWindowVisible, SetForegroundWindow, ShowWindow, SW_HIDE,
+            SW_RESTORE, SW_SHOW,
+        };
+        unsafe {
+            let visible = IsWindowVisible(hwnd).as_bool();
+            let fg = GetForegroundWindow();
+            if visible && fg.0 == hwnd.0 {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+                return;
+            }
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+            let _ = dock_companion_to_office();
+            let _ = SetForegroundWindow(hwnd);
+        }
+        return;
+    }
+    open_companion_ui(port);
+}
+
 pub fn open_companion_ui(port: u16) {
     #[cfg(windows)]
     if let Some(hwnd) = find_companion_hwnd() {
         use windows::Win32::UI::WindowsAndMessaging::{
-            SetForegroundWindow, ShowWindow, SW_RESTORE,
+            SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
         };
         unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = ShowWindow(hwnd, SW_RESTORE);
+            let _ = dock_companion_to_office();
             let _ = SetForegroundWindow(hwnd);
         }
-        let _ = dock_companion_to_office();
         return;
     }
 
@@ -344,7 +434,7 @@ pub fn open_companion_ui(port: u16) {
     for bin in &candidates {
         if Path::new(bin).is_file() {
             if Command::new(bin)
-                .args([app_arg.as_str(), "--window-size=460,780"])
+                .args([app_arg.as_str(), "--window-size=440,820"])
                 .spawn()
                 .is_ok()
             {
@@ -359,7 +449,7 @@ pub fn open_companion_ui(port: u16) {
     #[cfg(windows)]
     std::thread::spawn(|| {
         for _ in 0..24 {
-            std::thread::sleep(Duration::from_millis(300));
+            std::thread::sleep(Duration::from_millis(280));
             if dock_companion_to_office() {
                 break;
             }
@@ -451,11 +541,11 @@ pub fn spawn_tray(
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-        DispatchMessageW, GetCursorPos, GetForegroundWindow, GetMessageW, LoadIconW,
-        PostQuitMessage, RegisterClassW, SetForegroundWindow, TrackPopupMenu, TranslateMessage,
-        CW_USEDEFAULT, IDI_APPLICATION, MF_STRING, MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-        WINDOW_EX_STYLE, WM_APP, WM_COMMAND, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK,
-        WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPED,
+        DispatchMessageW, GetCursorPos, GetForegroundWindow, GetMessageW, IsWindowVisible,
+        LoadIconW, PostQuitMessage, RegisterClassW, SetForegroundWindow, TrackPopupMenu,
+        TranslateMessage, CW_USEDEFAULT, IDI_APPLICATION, MF_STRING, MSG, TPM_BOTTOMALIGN,
+        TPM_LEFTALIGN, WINDOW_EX_STYLE, WM_APP, WM_COMMAND, WM_DESTROY, WM_HOTKEY,
+        WM_LBUTTONDBLCLK, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPED,
     };
 
     const WM_TRAY: u32 = WM_APP + 1;
@@ -474,17 +564,21 @@ pub fn spawn_tray(
     let _ = UNLOAD_CB.set(on_unload);
     let _ = EXIT_CB.set(on_exit);
 
-    // Smart-pin background watcher: in "smart" mode, keep companion TopMost only when Office/WPS or Companion is foreground
+    // Smart-pin watcher: in "smart" mode, keep companion TopMost only when Office/WPS or Companion is foreground
     std::thread::spawn(|| {
         let mut last_top: Option<bool> = None;
         loop {
-            std::thread::sleep(Duration::from_millis(400));
+            std::thread::sleep(Duration::from_millis(350));
             let mode = PIN_MODE.load(Ordering::SeqCst);
             if mode != 1 {
                 last_top = None;
                 continue;
             }
             if let Some(comp) = find_companion_hwnd() {
+                if !unsafe { IsWindowVisible(comp).as_bool() } {
+                    last_top = None;
+                    continue;
+                }
                 let fg = unsafe { GetForegroundWindow() };
                 let should_top = fg.0 == comp.0 || is_office_exe(&hwnd_exe_name(fg));
                 if last_top != Some(should_top) {
@@ -531,7 +625,7 @@ pub fn spawn_tray(
                         } else {
                             "开机自启 (未开启 · 点击开启)"
                         };
-                        let lbl_ui = to_wide("打开 Office AI 伴生浮窗 (Alt+K)");
+                        let lbl_ui = to_wide("显示 / 隐藏伴生浮窗 (Alt+K)");
                         let lbl_dock = to_wide("贴边吸附到 Office 右侧");
                         let lbl_auto = to_wide(auto_lbl);
                         let lbl_unload = to_wide("释放本地显存 (Unload GPU)");
@@ -640,7 +734,7 @@ pub fn spawn_tray(
         let _ = RegisterHotKey(hwnd, HOTKEY_COMPANION, MOD_ALT | MOD_NOREPEAT, VK_K);
 
         let mut tip = [0u16; 128];
-        let tip_w = to_wide("wps-ai-kit v3.4 (WPS + Office 伴生浮窗 Alt+K)");
+        let tip_w = to_wide("wps-ai-kit v3.5 (Alt+K 秒呼/秒隐)");
         let copy_len = tip_w.len().min(127);
         tip[..copy_len].copy_from_slice(&tip_w[..copy_len]);
 
