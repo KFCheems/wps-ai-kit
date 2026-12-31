@@ -1,11 +1,13 @@
 {
   "port": 18080,
-  "provider": "openai",
+  "provider": "local",
   "idleUnloadMinutes": 5,
+  "autoUnloadOnWpsExit": true,
   "openai": {
-    "baseUrl": "https://api.deepseek.com/v1",
-    "apiKey": "sk-your-api-key",
-    "model": "deepseek-chat"
+    "baseUrl": "",
+    "apiKey": "",
+    "model": "deepseek-chat",
+    "visionModel": ""
   },
   "local": {
     "llamaPort": 8099,

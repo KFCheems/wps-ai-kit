@@ -3,8 +3,7 @@ name: Release
 on:
   push:
     tags:
-      - 'v*'
-  workflow_dispatch:
+      - "v*"
 
 permissions:
   contents: write
@@ -15,8 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@stable
 
       - name: Build release binary
         run: cargo build --release
@@ -24,21 +22,26 @@ jobs:
       - name: Package zip
         shell: pwsh
         run: |
-          $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { 'dev' }
-          $stage = "dist\wps-ai-kit-$tag-win64"
-          New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          Copy-Item target\release\wps-ai-kit.exe $stage\
-          Copy-Item -Recurse addin $stage\
-          Copy-Item -Recurse scripts $stage\
-          Copy-Item config.example.json, LICENSE, README.md $stage\
-          Compress-Archive -Path "$stage\*" -DestinationPath "dist\wps-ai-kit-$tag-win64.zip" -Force
-          $hash = (Get-FileHash "dist\wps-ai-kit-$tag-win64.zip" -Algorithm SHA256).Hash.ToLower()
-          "$hash  wps-ai-kit-$tag-win64.zip" | Out-File -Encoding ascii "dist\SHA256SUMS.txt"
+          $tag = $env:GITHUB_REF_NAME
+          $stage = "dist/wps-ai-kit-$tag-win64"
+          New-Item -ItemType Directory -Force -Path "$stage/scripts" | Out-Null
+          Copy-Item "target/release/wps-ai-kit.exe" "$stage/"
+          Copy-Item "config.example.json" "$stage/"
+          Copy-Item "README.md" "$stage/"
+          Copy-Item "LICENSE" "$stage/"
+          Copy-Item -Recurse "addin" "$stage/addin"
+          Remove-Item -Force -ErrorAction SilentlyContinue "$stage/addin/js/token.js"
+          Copy-Item "scripts/install.ps1" "$stage/scripts/"
+          Copy-Item "scripts/uninstall.ps1" "$stage/scripts/"
+          $zip = "dist/wps-ai-kit-$tag-win64.zip"
+          Compress-Archive -Path "$stage/*" -DestinationPath $zip -Force
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          "$hash  wps-ai-kit-$tag-win64.zip" | Out-File -Encoding ascii "dist/SHA256SUMS.txt"
 
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            dist/*.zip
+            dist/wps-ai-kit-*.zip
             dist/SHA256SUMS.txt
+          generate_release_notes: true

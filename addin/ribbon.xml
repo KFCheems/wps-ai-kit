@@ -1,17 +1,27 @@
 <customUI xmlns="http://schemas.microsoft.com/office/2006/01/customui" onLoad="OnAddinLoad">
-    <ribbon startFromScratch="false">
-        <tabs>
-            <tab id="tabLocalTools" label="本地工具">
-                <group id="grpLocalImage" label="OCR">
-                    <button id="btnOcrPane" label="截图/图片转文字" onAction="OnAction" getImage="GetImage" size="large"/>
-                </group>
-                <group id="grpLocalAI" label="AI 助手">
-                    <button id="btnTranslate" label="中英互译" onAction="OnAction" getImage="GetImage" size="large"/>
-                    <button id="btnPolish" label="润色选中" onAction="OnAction" getImage="GetImage" size="large"/>
-                    <button id="btnOutline" label="排版整理" onAction="OnAction" getImage="GetImage" size="large"/>
-                    <button id="btnSummary" label="摘要要点" onAction="OnAction" getImage="GetImage" size="large"/>
-                </group>
-            </tab>
-        </tabs>
-    </ribbon>
+  <ribbon startFromScratch="false">
+    <tabs>
+      <tab id="tabWpsAiKit" label="WPS AI Kit">
+        <group id="grpPanel" label="工作台">
+          <button id="btnOpenPane" label="AI 侧边栏" size="large" onAction="OnOpenTaskPane" getImage="GetImage"/>
+        </group>
+        <group id="grpWriter" label="文档 AI">
+          <button id="btnTrackPolish" label="修订润色" size="large" onAction="OnTrackPolish" getImage="GetImage"/>
+          <button id="btnReview" label="审阅批注" size="large" onAction="OnReviewComments" getImage="GetImage"/>
+          <button id="btnTranslate" label="一键翻译" size="large" onAction="OnQuickTranslate" getImage="GetImage"/>
+        </group>
+        <group id="grpSuite" label="表格 / 演示">
+          <button id="btnEtClean" label="表格公式" size="large" onAction="OnQuickEtTable" getImage="GetImage"/>
+          <button id="btnWppNotes" label="PPT 演讲稿" size="large" onAction="OnQuickWppNotes" getImage="GetImage"/>
+        </group>
+        <group id="grpVision" label="视觉 / OCR">
+          <button id="btnClipOcr" label="剪贴板 OCR" size="large" onAction="OnClipboardOcr" getImage="GetImage"/>
+          <button id="btnVisionTable" label="截图转表格" size="large" onAction="OnVisionTable" getImage="GetImage"/>
+        </group>
+        <group id="grpSys" label="模型">
+          <button id="btnUnload" label="释放显存" size="large" onAction="OnUnloadModel" getImage="GetImage"/>
+        </group>
+      </tab>
+    </tabs>
+  </ribbon>
 </customUI>

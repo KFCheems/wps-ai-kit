@@ -1,87 +1,94 @@
-[CmdletBinding()]
-param(
-    [switch]$AutoStart,
-    [switch]$StartNow
-)
+$ErrorActionPreference = "Stop"
+$Root = Split-Path -Parent $PSScriptRoot
+$AddinSrc = Join-Path $Root "addin"
+$ExePath = Join-Path $Root "wps-ai-kit.exe"
+$CfgPath = Join-Path $Root "config.json"
+$CfgExample = Join-Path $Root "config.example.json"
+$TokenTxt = Join-Path $Root "token.txt"
 
-$ErrorActionPreference = 'Stop'
-$ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
-$Root      = Split-Path -Parent $ScriptDir
-$ExePath   = Join-Path $Root 'wps-ai-kit.exe'
-if (-not (Test-Path $ExePath)) {
-    $BuildExe = Join-Path $Root 'target\release\wps-ai-kit.exe'
-    if (Test-Path $BuildExe) {
-        Copy-Item $BuildExe $ExePath -Force
-    } else {
-        throw "wps-ai-kit.exe not found. Download a release zip or run 'cargo build --release' first."
-    }
+if (!(Test-Path $ExePath)) {
+    Write-Host "[ERROR] wps-ai-kit.exe not found in $Root" -ForegroundColor Red
+    exit 1
 }
 
-function Ok($m) { Write-Host "[+] $m" -ForegroundColor Green }
-
-function New-Lnk {
-    param([string]$Path, [string]$Target, [string]$WorkDir)
-    $sh = New-Object -ComObject WScript.Shell
-    $lnk = $sh.CreateShortcut($Path)
-    $lnk.TargetPath = $Target
-    $lnk.WorkingDirectory = $WorkDir
-    $lnk.Save()
+if (!(Test-Path $CfgPath) -and (Test-Path $CfgExample)) {
+    Copy-Item $CfgExample $CfgPath
 }
 
-Write-Host '=== wps-ai-kit v1.0.0 install ===' -ForegroundColor Cyan
-
-# 1) Create config.json from example if missing
-$cfgPath = Join-Path $Root 'config.json'
-$exPath  = Join-Path $Root 'config.example.json'
-if (-not (Test-Path $cfgPath) -and (Test-Path $exPath)) {
-    Copy-Item $exPath $cfgPath
-    Ok "Created $cfgPath (edit it to set your OpenAI-compatible API or local GGUF model)"
-}
-
-# 2) Generate 192-bit local auth token & inject into addin/js/token.js
-$tokPath = Join-Path $Root 'token.txt'
-if (-not (Test-Path $tokPath) -or ((Get-Content $tokPath -Raw).Trim().Length -lt 32)) {
+if (!(Test-Path $TokenTxt)) {
     $bytes = New-Object byte[] 24
     [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
-    $tok = -join ($bytes | ForEach-Object { $_.ToString('x2') })
-    [IO.File]::WriteAllText($tokPath, "$tok`n", (New-Object System.Text.UTF8Encoding($false)))
-    Ok 'Generated 192-bit local auth token'
-} else {
-    $tok = (Get-Content $tokPath -Raw).Trim()
-    Ok 'Local auth token ready'
+    $tok = ($bytes | ForEach-Object { $_.ToString("x2") }) -join ""
+    [System.IO.File]::WriteAllText($TokenTxt, "$tok`n", [System.Text.Encoding]::ASCII)
 }
-$tokJs = Join-Path $Root 'addin\js\token.js'
-[IO.File]::WriteAllText($tokJs, "window.WPS_LOCAL_TOKEN = `"$tok`";`n", (New-Object System.Text.UTF8Encoding($false)))
+$Token = (Get-Content $TokenTxt -Raw).Trim()
+$TokenJs = "window.WPS_AI_TOKEN = `"$Token`";`n"
+[System.IO.File]::WriteAllText((Join-Path $AddinSrc "js\token.js"), $TokenJs, [System.Text.Encoding]::ASCII)
 
-# 3) Deploy WPS JS Addin for Writer (wps), Spreadsheets (et), Presentation (wpp)
-$jsaddons = Join-Path $env:APPDATA 'kingsoft\wps\jsaddons'
-$addinDst = Join-Path $jsaddons 'WpsAiKit_1.0.0'
-New-Item -ItemType Directory -Force -Path $jsaddons | Out-Null
-if (Test-Path $addinDst) { Remove-Item $addinDst -Recurse -Force }
-Copy-Item (Join-Path $Root 'addin') $addinDst -Recurse -Force
+$JsAddonsRoot = Join-Path $env:APPDATA "kingsoft\wps\jsaddons"
+New-Item -ItemType Directory -Force -Path $JsAddonsRoot | Out-Null
 
-$publishXml = @'
-<jsplugins>
-  <jsplugin name="WpsAiKit" type="wps" url="WpsAiKit_1.0.0" version="1.0.0" enable="enable_dev" install="null" customDomain=""/>
-  <jsplugin name="WpsAiKit" type="et" url="WpsAiKit_1.0.0" version="1.0.0" enable="enable_dev" install="null" customDomain=""/>
-  <jsplugin name="WpsAiKit" type="wpp" url="WpsAiKit_1.0.0" version="1.0.0" enable="enable_dev" install="null" customDomain=""/>
-</jsplugins>
-'@
-[IO.File]::WriteAllText((Join-Path $jsaddons 'publish.xml'), $publishXml, (New-Object System.Text.UTF8Encoding($false)))
-Ok "Deployed WpsAiKit_1.0.0 (wps/et/wpp) to $addinDst"
-
-# 4) Optional Startup shortcut (default OFF; wps-ai-kit.exe runs natively with zero console window)
-$startupLnk = Join-Path ([Environment]::GetFolderPath('Startup')) 'WpsAiKit.lnk'
-if ($AutoStart) {
-    New-Lnk -Path $startupLnk -Target $ExePath -WorkDir $Root
-    Ok "Enabled silent Startup autostart: $startupLnk"
-} elseif (Test-Path $startupLnk) {
-    Remove-Item $startupLnk -Force
+# Clean legacy v1.0.0 folder if present
+$OldDest = Join-Path $JsAddonsRoot "WpsAiKit_1.0.0"
+if (Test-Path $OldDest) {
+    Remove-Item -Recurse -Force $OldDest
 }
 
-if ($StartNow) {
-    Start-Process -FilePath $ExePath -WorkingDirectory $Root
-    Ok 'Started wps-ai-kit.exe silently in background'
+$AddinName = "WpsAiKit"
+$AddinVer = "2.0.0"
+$Dest = Join-Path $JsAddonsRoot "${AddinName}_${AddinVer}"
+if (Test-Path $Dest) {
+    Remove-Item -Recurse -Force $Dest
+}
+Copy-Item -Recurse -Force $AddinSrc $Dest
+
+$PublishXml = Join-Path $JsAddonsRoot "publish.xml"
+[xml]$doc = $null
+if (Test-Path $PublishXml) {
+    try { [xml]$doc = Get-Content $PublishXml -Raw } catch { $doc = $null }
+}
+if ($null -eq $doc -or $null -eq $doc.DocumentElement -or $doc.DocumentElement.Name -ne "jsplugins") {
+    [xml]$doc = "<jsplugins></jsplugins>"
 }
 
-Ok 'Done. Double-click wps-ai-kit.exe whenever you want to use AI/OCR in WPS.'
+$rootNode = $doc.DocumentElement
+$existing = @($rootNode.SelectNodes("jsplugin[@name='$AddinName']"))
+foreach ($node in $existing) {
+    [void]$rootNode.RemoveChild($node)
+}
+
+foreach ($t in @("wps", "et", "wpp")) {
+    $el = $doc.CreateElement("jsplugin")
+    $el.SetAttribute("name", $AddinName)
+    $el.SetAttribute("type", $t)
+    $el.SetAttribute("url", $Dest)
+    $el.SetAttribute("version", $AddinVer)
+    [void]$rootNode.AppendChild($el)
+}
+$doc.Save($PublishXml)
+
+# Restart service cleanly in background (zero console window, native tray icon)
+Get-Process -Name "wps-ai-kit" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+Start-Sleep -Milliseconds 300
+Start-Process -FilePath $ExePath -WorkingDirectory $Root
+
+$scheme = "http"
+$healthUrl = "${scheme}://127.0.0.1:18080/health"
+$ok = $false
+for ($i = 0; $i -lt 15; $i++) {
+    Start-Sleep -Milliseconds 300
+    try {
+        $raw = & curl.exe -s --noproxy "*" --max-time 2 $healthUrl 2>$null
+        if ($raw) {
+            $res = $raw | ConvertFrom-Json
+            if ($res.ok) {
+                Write-Host "[OK] WPS AI Kit v$($res.version) installed & running (OCR: $($res.ocrEngine), PID: $($res.pid))" -ForegroundColor Green
+                $ok = $true
+                break
+            }
+        }
+    } catch {}
+}
+if (-not $ok) {
+    Write-Host "[WARN] Addin installed to $Dest, but health check timed out." -ForegroundColor Yellow
+}

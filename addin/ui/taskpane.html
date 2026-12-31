@@ -1,88 +1,203 @@
-<!DOCTYPE html>
-<html>
+<!doctype html>
+<html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<title>本地工具</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>WPS AI Kit v2.0</title>
 <style>
+  :root {
+    --bg: #f6f8fb; --card: #ffffff; --line: #e2e8f0; --text: #0f172a; --muted: #64748b;
+    --accent: #2563eb; --accent-hover: #1d4ed8; --danger: #dc2626; --ok: #16a34a;
+  }
   * { box-sizing: border-box; }
-  body { font-family: "Microsoft YaHei", sans-serif; margin: 0; padding: 12px; background: #f5f6f8; color: #1f2329; font-size: 13px; }
-  .tabs { display: flex; gap: 6px; margin-bottom: 10px; }
-  .tab { flex: 1; padding: 7px 0; border: 1px solid #dcdfe6; border-radius: 6px; background: #fff; color: #4e5969; cursor: pointer; font-weight: 600; }
-  .tab.active { background: #1f6feb; color: #fff; border-color: #1f6feb; }
-  .panel { display: none; }
+  body { margin: 0; font: 13px/1.45 -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif; background: var(--bg); color: var(--text); }
+  .topbar { display: flex; align-items: center; justify-content: space-between; padding: 8px 10px; background: var(--card); border-bottom: 1px solid var(--line); }
+  .brand { font-weight: 700; font-size: 13px; display: flex; align-items: center; gap: 6px; }
+  .badge { font-size: 11px; padding: 1px 6px; border-radius: 99px; background: #eff6ff; color: var(--accent); font-weight: 600; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: #94a3b8; display: inline-block; }
+  .dot.ok { background: var(--ok); }
+  .dot.err { background: var(--danger); }
+  .tabs { display: flex; background: var(--card); border-bottom: 1px solid var(--line); }
+  .tab { flex: 1; text-align: center; padding: 7px 4px; font-size: 12px; font-weight: 600; color: var(--muted); cursor: pointer; border-bottom: 2px solid transparent; }
+  .tab.active { color: var(--accent); border-bottom-color: var(--accent); }
+  .panel { display: none; padding: 10px; }
   .panel.active { display: block; }
-  .card { background: #fff; border: 1px solid #e5e6eb; border-radius: 8px; padding: 10px; margin-bottom: 10px; }
-  .row { display: flex; gap: 6px; margin-bottom: 6px; }
-  .row > button { flex: 1; margin-bottom: 0; }
-  input[type=text], textarea { width: 100%; border: 1px solid #d5d9df; border-radius: 6px; padding: 7px 8px; font-size: 12px; font-family: "Microsoft YaHei", sans-serif; }
-  input[type=text] { margin-bottom: 6px; }
-  input[type=file] { width: 100%; font-size: 12px; margin-bottom: 6px; }
-  textarea { height: 185px; resize: vertical; line-height: 1.5; }
-  button { width: 100%; padding: 7px 8px; border: 0; border-radius: 6px; background: #1f6feb; color: #fff; font-size: 12px; cursor: pointer; margin-bottom: 6px; }
-  button.sec { background: #5c6b7a; }
-  button.ghost { background: #edf0f5; color: #1f2329; }
-  button:disabled { opacity: 0.55; cursor: default; }
-  #status { font-size: 12px; color: #4e5969; min-height: 18px; margin-bottom: 6px; word-break: break-all; }
-  .meta { display: flex; justify-content: space-between; align-items: center; font-size: 11px; color: #86909c; }
-  .meta button { width: auto; padding: 3px 8px; margin: 0; font-size: 11px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 8px; margin-bottom: 8px; }
+  .row { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; margin-bottom: 6px; }
+  .row:last-child { margin-bottom: 0; }
+  button { border: 1px solid var(--line); background: #fff; color: var(--text); border-radius: 6px; padding: 5px 9px; font-size: 12px; cursor: pointer; transition: .12s; }
+  button:hover { background: #f1f5f9; }
+  button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+  button.primary:hover { background: var(--accent-hover); }
+  button.danger { color: var(--danger); border-color: #fecaca; background: #fef2f2; }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+  textarea, input, select { width: 100%; border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; font: inherit; background: #fff; color: var(--text); }
+  textarea { resize: vertical; min-height: 76px; }
+  .out { min-height: 120px; font-family: inherit; background: #fafcff; }
+  .chip { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; padding: 2px 7px; border-radius: 99px; background: #f1f5f9; color: #334155; }
+  .status { font-size: 11px; color: var(--muted); min-height: 16px; margin-top: 4px; }
+  .status.err { color: var(--danger); }
+  .status.ok { color: var(--ok); }
+  .chk { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: #334155; cursor: pointer; }
+  .chk input { width: auto; margin: 0; }
+  .preset-item { display: flex; align-items: center; justify-content: space-between; padding: 7px 8px; border: 1px solid var(--line); border-radius: 7px; margin-bottom: 6px; background: #fff; }
+  .preset-title { font-weight: 600; font-size: 12px; }
+  .preset-tag { font-size: 10px; padding: 1px 5px; border-radius: 4px; background: #eff6ff; color: var(--accent); margin-left: 4px; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+  .field label { display: block; font-size: 11px; color: var(--muted); margin-bottom: 2px; }
+  .dropzone { border: 1.5px dashed #cbd5e1; border-radius: 8px; padding: 12px; text-align: center; font-size: 12px; color: var(--muted); cursor: pointer; background: #f8fafc; }
+  .dropzone.over { border-color: var(--accent); background: #eff6ff; color: var(--accent); }
 </style>
 </head>
 <body>
+  <div class="topbar">
+    <div class="brand">
+      <span id="svcDot" class="dot"></span>
+      <span>WPS AI Kit</span>
+      <span id="appBadge" class="badge">WPS</span>
+    </div>
+    <div class="row" style="margin:0">
+      <span id="modelBadge" class="chip">--</span>
+      <button id="btnUnloadTop" title="释放本地模型显存">释放显存</button>
+    </div>
+  </div>
+
   <div class="tabs">
-    <button class="tab active" id="tabOcr">OCR 识别</button>
-    <button class="tab" id="tabAi">AI 助手</button>
+    <div class="tab active" data-tab="ai">AI 助手</div>
+    <div class="tab" data-tab="vision">视觉 / OCR</div>
+    <div class="tab" data-tab="presets">技能包</div>
+    <div class="tab" data-tab="settings">设置</div>
   </div>
 
-  <div id="status"></div>
-
-  <div id="panelOcr" class="panel active">
+  <!-- TAB 1: AI -->
+  <div id="tab-ai" class="panel active">
     <div class="card">
-      <button id="btnOcrClip">识别剪贴板（截图 / 图片路径）</button>
-      <input type="text" id="path" placeholder="或粘贴图片路径，例如 D:\scan.png">
       <div class="row">
-        <button id="btnOcrPath" class="sec">识别路径</button>
-        <button id="btnOcrFile" class="ghost">选文件识别</button>
+        <button id="btnReadSel">读取选区</button>
+        <button id="btnReadAll">读取全文/表格/PPT</button>
+        <label class="chk"><input type="checkbox" id="chkOutline">附带大纲</label>
+        <label class="chk"><input type="checkbox" id="chkMultiTurn">多轮对话</label>
+        <button id="btnClearChat" style="margin-left:auto">新对话</button>
       </div>
-      <input type="file" id="file" accept="image/*" style="display:none">
+      <textarea id="aiInput" placeholder="选中文档内容点“读取选区”，或直接输入指令..."></textarea>
+      <div class="row" style="margin-top:6px">
+        <input id="customPrompt" placeholder="可选：自定义指令（留空则按任务执行）" style="flex:1">
+        <button id="btnStop" class="danger" style="display:none">停止</button>
+      </div>
+      <div class="row" style="margin-top:6px">
+        <button class="primary" data-task="polish">润色</button>
+        <button class="primary" data-task="translate">翻译</button>
+        <button data-task="outline">大纲</button>
+        <button data-task="summary">纪要</button>
+        <button data-task="review">审阅批注</button>
+        <button data-task="et_table">表格公式</button>
+        <button data-task="wpp_notes">PPT 演讲稿</button>
+        <button data-task="custom">自定义</button>
+      </div>
     </div>
+
     <div class="card">
-      <textarea id="ocrOut" spellcheck="false" placeholder="识别结果"></textarea>
-      <div style="height:6px"></div>
       <div class="row">
-        <button id="btnOcrProof" class="sec">AI 校对</button>
-        <button id="btnOcrInsert">插入光标处</button>
-        <button id="btnOcrCopy" class="ghost">复制</button>
+        <input id="refPath" placeholder="参考文档路径 (.docx/.pptx/.xlsx/.md/.txt)" style="flex:1">
+        <button id="btnAddRef">挂载</button>
+        <button id="btnClearRef">清空</button>
       </div>
+      <div id="refList" class="row" style="margin:0"></div>
+    </div>
+
+    <div class="card">
+      <textarea id="aiOutput" class="out" placeholder="流式输出结果..."></textarea>
+      <div class="row" style="margin-top:6px">
+        <button class="primary" id="btnApplyTrack">修订替换</button>
+        <button id="btnApplyComments">写入批注</button>
+        <button id="btnApplyReplace">覆盖选区</button>
+        <button id="btnApplyInsert">末尾插入</button>
+        <button id="btnApplyEt">写回表格</button>
+        <button id="btnApplyWpp">写入备注</button>
+        <button id="btnCopyOut">复制</button>
+      </div>
+      <div id="aiStatus" class="status"></div>
     </div>
   </div>
 
-  <div id="panelAi" class="panel">
+  <!-- TAB 2: VISION / OCR -->
+  <div id="tab-vision" class="panel">
     <div class="card">
       <div class="row">
-        <button data-task="translate">中英互译</button>
-        <button data-task="polish">润色</button>
+        <button class="primary" id="btnOcrClip">20ms 剪贴板 OCR</button>
+        <button class="primary" id="btnVisTable">截图直转表格</button>
+        <button id="btnVisFormula">截图转 LaTeX</button>
       </div>
-      <div class="row">
-        <button data-task="outline" class="sec">排版大纲</button>
-        <button data-task="summary" class="sec">摘要要点</button>
+      <div id="dropZone" class="dropzone">点击选图 / 拖拽图片到此处 / Ctrl+V 粘贴截图</div>
+      <input type="file" id="fileInput" accept="image/*" style="display:none">
+      <div class="row" style="margin-top:6px">
+        <input id="imgPath" placeholder="或粘贴本地图片路径..." style="flex:1">
+        <button id="btnOcrPath">识别路径</button>
       </div>
-      <input type="text" id="customPrompt" placeholder="自定义指令（可选，如：改为正式邮件语气）">
-      <button id="btnCustomRun" class="ghost">按指令处理选中文字</button>
     </div>
     <div class="card">
-      <textarea id="aiOut" spellcheck="false" placeholder="生成结果预览（确认后再写入文档）"></textarea>
-      <div style="height:6px"></div>
-      <div class="row">
-        <button id="btnAiReplace">替换选区</button>
-        <button id="btnAiInsert" class="sec">插入下方</button>
-        <button id="btnAiCopy" class="ghost">复制</button>
+      <textarea id="ocrOutput" class="out" placeholder="识别结果..."></textarea>
+      <div class="row" style="margin-top:6px">
+        <button class="primary" id="btnOcrInsert">插入文档</button>
+        <button class="primary" id="btnOcrTableInsert">插入原生表格</button>
+        <button id="btnOcrProofread">AI 校对</button>
+        <button id="btnOcrCopy">复制</button>
       </div>
+      <div id="ocrStatus" class="status"></div>
     </div>
   </div>
 
-  <div class="meta">
-    <span id="backendInfo">127.0.0.1:18080</span>
-    <button id="btnUnload" class="ghost">释放显存</button>
+  <!-- TAB 3: PRESETS -->
+  <div id="tab-presets" class="panel">
+    <div id="presetList"></div>
+    <div id="presetStatus" class="status"></div>
+  </div>
+
+  <!-- TAB 4: SETTINGS -->
+  <div id="tab-settings" class="panel">
+    <div class="card">
+      <div class="grid2">
+        <div class="field">
+          <label>模型引擎</label>
+          <select id="cfgProvider">
+            <option value="local">本地 llama.cpp</option>
+            <option value="openai">云端 OpenAI 兼容 API</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>空闲自动释放 (分钟)</label>
+          <input id="cfgIdleMin" type="number" min="1" value="5">
+        </div>
+      </div>
+      <div class="row" style="margin-top:6px">
+        <label class="chk"><input type="checkbox" id="cfgWpsExit" checked>WPS 退出 60 秒自动释放本地显存</label>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="field"><label>API Base URL (OpenAI / DeepSeek / Ollama / vLLM)</label><input id="cfgBaseUrl" placeholder=".../v1"></div>
+      <div class="field" style="margin-top:6px"><label>API Key</label><input id="cfgApiKey" type="password" placeholder="sk-..."></div>
+      <div class="grid2" style="margin-top:6px">
+        <div class="field"><label>文本模型</label><input id="cfgModel" placeholder="deepseek-chat"></div>
+        <div class="field"><label>视觉多模态模型 (可选)</label><input id="cfgVisionModel" placeholder="gpt-4o-mini / qwen-vl-max"></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="field"><label>llama-server.exe 路径</label><input id="cfgLlamaExe"></div>
+      <div class="field" style="margin-top:6px"><label>本地 GGUF 模型路径</label><input id="cfgModelPath"></div>
+      <div class="grid2" style="margin-top:6px">
+        <div class="field"><label>GPU Layers (-ngl)</label><input id="cfgGpuLayers" type="number"></div>
+        <div class="field"><label>上下文窗口 (-c)</label><input id="cfgCtxSize" type="number"></div>
+      </div>
+    </div>
+
+    <div class="row">
+      <button class="primary" id="btnSaveCfg">保存配置</button>
+      <button id="btnTestAi">一键测试连通性</button>
+      <button id="btnReloadCfg">重新读取</button>
+    </div>
+    <div id="cfgStatus" class="status"></div>
   </div>
 
   <script src="../js/token.js"></script>
