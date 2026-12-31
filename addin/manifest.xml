@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<JsPlugin>
+  <ApiVersion>1.0.0</ApiVersion>
+  <Name>WpsLocal</Name>
+  <Description>WPS 本地能力：图片转文字/Word、本地翻译、润色、排版、摘要</Description>
+</JsPlugin>

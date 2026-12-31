@@ -1,0 +1,13 @@
+/target/
+/runtime/
+/models/
+/dist/
+config.json
+token.txt
+service.log
+addin/js/token.js
+*.gguf
+*.lnk
+*.log
+*.zip
+wps-ai-kit.exe 

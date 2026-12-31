@@ -1,0 +1,18 @@
+{
+  "port": 18080,
+  "provider": "openai",
+  "idleUnloadMinutes": 5,
+  "openai": {
+    "baseUrl": "https://api.deepseek.com/v1",
+    "apiKey": "sk-your-api-key",
+    "model": "deepseek-chat"
+  },
+  "local": {
+    "llamaPort": 8099,
+    "llamaExe": "runtime\\llama\\llama-server.exe",
+    "modelPath": "models\\Qwen2.5-3B-Instruct-Q4_K_M.gguf",
+    "gpuLayers": 99,
+    "ctxSize": 4096,
+    "threads": 8
+  }
+}

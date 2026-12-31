@@ -1,0 +1,21 @@
+[package]
+name = "wps-ai-kit"
+version = "1.0.0"
+edition = "2021"
+description = "Lightweight pure-Rust local AI & offline WinRT OCR bridge for WPS Office (Writer / Spreadsheets / Presentation)"
+license = "MIT"
+
+[dependencies]
+base64 = "0.22"
+getrandom = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tiny_http = "0.12"
+ureq = { version = "2", default-features = false, features = ["json", "tls"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

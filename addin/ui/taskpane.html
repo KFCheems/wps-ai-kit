@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>本地工具</title>
+<style>
+  * { box-sizing: border-box; }
+  body { font-family: "Microsoft YaHei", sans-serif; margin: 0; padding: 12px; background: #f5f6f8; color: #1f2329; font-size: 13px; }
+  .tabs { display: flex; gap: 6px; margin-bottom: 10px; }
+  .tab { flex: 1; padding: 7px 0; border: 1px solid #dcdfe6; border-radius: 6px; background: #fff; color: #4e5969; cursor: pointer; font-weight: 600; }
+  .tab.active { background: #1f6feb; color: #fff; border-color: #1f6feb; }
+  .panel { display: none; }
+  .panel.active { display: block; }
+  .card { background: #fff; border: 1px solid #e5e6eb; border-radius: 8px; padding: 10px; margin-bottom: 10px; }
+  .row { display: flex; gap: 6px; margin-bottom: 6px; }
+  .row > button { flex: 1; margin-bottom: 0; }
+  input[type=text], textarea { width: 100%; border: 1px solid #d5d9df; border-radius: 6px; padding: 7px 8px; font-size: 12px; font-family: "Microsoft YaHei", sans-serif; }
+  input[type=text] { margin-bottom: 6px; }
+  input[type=file] { width: 100%; font-size: 12px; margin-bottom: 6px; }
+  textarea { height: 185px; resize: vertical; line-height: 1.5; }
+  button { width: 100%; padding: 7px 8px; border: 0; border-radius: 6px; background: #1f6feb; color: #fff; font-size: 12px; cursor: pointer; margin-bottom: 6px; }
+  button.sec { background: #5c6b7a; }
+  button.ghost { background: #edf0f5; color: #1f2329; }
+  button:disabled { opacity: 0.55; cursor: default; }
+  #status { font-size: 12px; color: #4e5969; min-height: 18px; margin-bottom: 6px; word-break: break-all; }
+  .meta { display: flex; justify-content: space-between; align-items: center; font-size: 11px; color: #86909c; }
+  .meta button { width: auto; padding: 3px 8px; margin: 0; font-size: 11px; }
+</style>
+</head>
+<body>
+  <div class="tabs">
+    <button class="tab active" id="tabOcr">OCR 识别</button>
+    <button class="tab" id="tabAi">AI 助手</button>
+  </div>
+
+  <div id="status"></div>
+
+  <div id="panelOcr" class="panel active">
+    <div class="card">
+      <button id="btnOcrClip">识别剪贴板（截图 / 图片路径）</button>
+      <input type="text" id="path" placeholder="或粘贴图片路径，例如 D:\scan.png">
+      <div class="row">
+        <button id="btnOcrPath" class="sec">识别路径</button>
+        <button id="btnOcrFile" class="ghost">选文件识别</button>
+      </div>
+      <input type="file" id="file" accept="image/*" style="display:none">
+    </div>
+    <div class="card">
+      <textarea id="ocrOut" spellcheck="false" placeholder="识别结果"></textarea>
+      <div style="height:6px"></div>
+      <div class="row">
+        <button id="btnOcrProof" class="sec">AI 校对</button>
+        <button id="btnOcrInsert">插入光标处</button>
+        <button id="btnOcrCopy" class="ghost">复制</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="panelAi" class="panel">
+    <div class="card">
+      <div class="row">
+        <button data-task="translate">中英互译</button>
+        <button data-task="polish">润色</button>
+      </div>
+      <div class="row">
+        <button data-task="outline" class="sec">排版大纲</button>
+        <button data-task="summary" class="sec">摘要要点</button>
+      </div>
+      <input type="text" id="customPrompt" placeholder="自定义指令（可选，如：改为正式邮件语气）">
+      <button id="btnCustomRun" class="ghost">按指令处理选中文字</button>
+    </div>
+    <div class="card">
+      <textarea id="aiOut" spellcheck="false" placeholder="生成结果预览（确认后再写入文档）"></textarea>
+      <div style="height:6px"></div>
+      <div class="row">
+        <button id="btnAiReplace">替换选区</button>
+        <button id="btnAiInsert" class="sec">插入下方</button>
+        <button id="btnAiCopy" class="ghost">复制</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="meta">
+    <span id="backendInfo">127.0.0.1:18080</span>
+    <button id="btnUnload" class="ghost">释放显存</button>
+  </div>
+
+  <script src="../js/token.js"></script>
+  <script src="../js/taskpane.js"></script>
+</body>
+</html>

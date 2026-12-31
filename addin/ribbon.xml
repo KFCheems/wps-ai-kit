@@ -1,0 +1,17 @@
+<customUI xmlns="http://schemas.microsoft.com/office/2006/01/customui" onLoad="OnAddinLoad">
+    <ribbon startFromScratch="false">
+        <tabs>
+            <tab id="tabLocalTools" label="本地工具">
+                <group id="grpLocalImage" label="OCR">
+                    <button id="btnOcrPane" label="截图/图片转文字" onAction="OnAction" getImage="GetImage" size="large"/>
+                </group>
+                <group id="grpLocalAI" label="AI 助手">
+                    <button id="btnTranslate" label="中英互译" onAction="OnAction" getImage="GetImage" size="large"/>
+                    <button id="btnPolish" label="润色选中" onAction="OnAction" getImage="GetImage" size="large"/>
+                    <button id="btnOutline" label="排版整理" onAction="OnAction" getImage="GetImage" size="large"/>
+                    <button id="btnSummary" label="摘要要点" onAction="OnAction" getImage="GetImage" size="large"/>
+                </group>
+            </tab>
+        </tabs>
+    </ribbon>
+</customUI>
