@@ -674,7 +674,18 @@ fn handle_request(mut req: Request, state: Arc<AppState>) {
         (Method::Post, "/office/open-ui") => {
             let c = load_config(&state.root_dir);
             tray::open_companion_ui(c.port);
-            respond_json(req, &origin, 200, json!({ "ok": true }));
+            respond_json(req, &origin, 200, json!({ "ok": true, "pinned": tray::is_companion_pinned() }));
+        }
+        (Method::Get, "/office/pin") => {
+            respond_json(req, &origin, 200, json!({ "ok": true, "pinned": tray::is_companion_pinned() }));
+        }
+        (Method::Post, "/office/pin") => {
+            let body = read_json_body(&mut req).unwrap_or_else(|_| json!({}));
+            let pinned = body["pinned"]
+                .as_bool()
+                .unwrap_or_else(|| !tray::is_companion_pinned());
+            let found = tray::set_companion_pinned(pinned);
+            respond_json(req, &origin, 200, json!({ "ok": true, "pinned": pinned, "found": found }));
         }
         _ => respond_json(req, &origin, 404, json!({ "error": "unknown endpoint" })),
     }

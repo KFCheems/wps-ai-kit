@@ -1,11 +1,94 @@
 use std::path::Path;
 use std::process::Command;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
+static COMPANION_PINNED: AtomicBool = AtomicBool::new(true);
+
+pub fn is_companion_pinned() -> bool {
+    COMPANION_PINNED.load(Ordering::SeqCst)
+}
+
+#[cfg(windows)]
+pub fn find_companion_hwnd() -> Option<windows::Win32::Foundation::HWND> {
+    use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowTextW, IsWindowVisible};
+
+    struct SearchCtx {
+        found: Option<HWND>,
+    }
+
+    unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        if !IsWindowVisible(hwnd).as_bool() {
+            return BOOL(1);
+        }
+        let mut buf = [0u16; 256];
+        let len = GetWindowTextW(hwnd, &mut buf);
+        if len > 0 {
+            let title = String::from_utf16_lossy(&buf[..len as usize]);
+            if title.contains("Office 伴生浮窗") {
+                let ctx = &mut *(lparam.0 as *mut SearchCtx);
+                ctx.found = Some(hwnd);
+                return BOOL(0);
+            }
+        }
+        BOOL(1)
+    }
+
+    let mut ctx = SearchCtx { found: None };
+    unsafe {
+        let _ = EnumWindows(Some(enum_cb), LPARAM(&mut ctx as *mut _ as isize));
+    }
+    ctx.found
+}
+
+#[cfg(windows)]
+pub fn set_companion_pinned(pinned: bool) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SetWindowPos, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    };
+
+    COMPANION_PINNED.store(pinned, Ordering::SeqCst);
+    if let Some(hwnd) = find_companion_hwnd() {
+        let insert_after = if pinned { HWND_TOPMOST } else { HWND_NOTOPMOST };
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                insert_after,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+        return true;
+    }
+    false
+}
+
+#[cfg(not(windows))]
+pub fn set_companion_pinned(pinned: bool) -> bool {
+    COMPANION_PINNED.store(pinned, Ordering::SeqCst);
+    false
+}
 
 pub fn open_companion_ui(port: u16) {
+    #[cfg(windows)]
+    if let Some(hwnd) = find_companion_hwnd() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SetForegroundWindow, ShowWindow, SW_RESTORE,
+        };
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+            let _ = SetForegroundWindow(hwnd);
+        }
+        let _ = set_companion_pinned(is_companion_pinned());
+        return;
+    }
+
     let url = format!("{}://127.0.0.1:{}/addin/ui/companion.html", "http", port);
     let app_arg = format!("--app={}", url);
     let candidates = [
@@ -13,6 +96,7 @@ pub fn open_companion_ui(port: u16) {
         r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
         r"C:\Program Files\Google\Chrome\Application\chrome.exe",
     ];
+    let mut launched = false;
     for bin in &candidates {
         if Path::new(bin).is_file() {
             if Command::new(bin)
@@ -20,11 +104,24 @@ pub fn open_companion_ui(port: u16) {
                 .spawn()
                 .is_ok()
             {
-                return;
+                launched = true;
+                break;
             }
         }
     }
-    let _ = Command::new("cmd").args(["/c", "start", "", &url]).spawn();
+    if !launched {
+        let _ = Command::new("cmd").args(["/c", "start", "", &url]).spawn();
+    }
+    #[cfg(windows)]
+    std::thread::spawn(|| {
+        let want_pin = is_companion_pinned();
+        for _ in 0..24 {
+            std::thread::sleep(Duration::from_millis(300));
+            if set_companion_pinned(want_pin) {
+                break;
+            }
+        }
+    });
 }
 
 #[cfg(windows)]

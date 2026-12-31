@@ -10,6 +10,25 @@
   let lastAiOutput = '';
   let lastAuditIssues = [];
   let agentHistory = [];
+  let isPinned = true;
+
+  function renderPinBtn() {
+    const btn = $('btnPin');
+    if (!btn) return;
+    btn.classList.toggle('active', isPinned);
+    btn.textContent = isPinned ? '已置顶' : '置顶';
+  }
+
+  async function syncPinState() {
+    try {
+      const res = await api('/office/pin');
+      isPinned = !!res.pinned;
+      renderPinBtn();
+      if (isPinned) {
+        await api('/office/pin', 'POST', { pinned: true });
+      }
+    } catch (_) {}
+  }
 
   const $ = (id) => document.getElementById(id);
 
@@ -577,6 +596,18 @@
     }
   });
 
+  $('btnPin').addEventListener('click', async () => {
+    try {
+      const res = await api('/office/pin', 'POST', { pinned: !isPinned });
+      isPinned = !!res.pinned;
+      renderPinBtn();
+      toast(isPinned ? '已置顶在最顶端' : '已取消置顶');
+    } catch (e) {
+      toast('置顶切换失败: ' + e.message);
+    }
+  });
+
+  syncPinState();
   pollStatus();
   setInterval(pollStatus, 700);
 })();

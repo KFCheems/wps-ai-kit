@@ -71,6 +71,23 @@
     color: var(--muted);
     white-space: nowrap;
   }
+  .pin-btn {
+    border: 1px solid var(--border);
+    background: #f8fafc;
+    color: var(--muted);
+    border-radius: 6px;
+    padding: 2px 7px;
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .pin-btn:hover { border-color: var(--accent); color: var(--accent); }
+  .pin-btn.active {
+    background: #eff6ff;
+    border-color: var(--accent);
+    color: var(--accent);
+  }
   .tabs {
     display: flex;
     background: var(--card);
@@ -243,6 +260,7 @@
       <span id="hostBadge" class="badge none">未连接</span>
       <span id="docName" class="doc-name">等待 Word / Excel / PPT</span>
       <span id="selMeta" class="sel-meta"></span>
+      <button id="btnPin" class="pin-btn active" title="切换窗口置顶 (Always on Top)">已置顶</button>
     </div>
     <div id="flagRow" class="status-row" style="display:none">
       <span id="compatBadge" class="badge compat" style="display:none">.doc 兼容模式</span>
