@@ -1,8 +1,13 @@
-# WPS AI Kit v2.2
+# WPS AI Kit v2.3
 
-纯 Rust 单文件（~1.75 MB）本地后端 + WPS 三端原生 JS 加载项（文字 `wps` / 表格 `et` / 演示 `wpp`），零黑框、零开机常驻、零 PowerShell 依赖，内置**选中即处理（Selection-First）零复制粘贴体验**与**洁净 WPS 纯离线模式**。
+纯 Rust 单文件（~1.75 MB）本地后端 + WPS 三端原生 JS 加载项（文字 `wps` / 表格 `et` / 演示 `wpp`），**完全跟随 WPS 启停（未开 WPS 时 0 进程 0 内存，关 WPS 后 6 秒自动卸载显存并退出）**，内置**选中即处理（Selection-First）**与**洁净 WPS 纯离线模式**。
 
-## v2.2 核心能力
+## v2.3 核心能力
+
+- **跟随 WPS 自动启停（零常驻）**：
+  - **开 WPS 自动拉起**：基于 Windows 内核进程创建事件（Event 4688 任务计划 `WpsAiKit-FollowWps`）+ WPS 加载项 `OAAssist.ShellExecute` 双保险；未开 WPS 时 0 后台进程、0 MB 内存。
+  - **关 WPS 自动退出**：全部 `wps.exe` / `et.exe` / `wpp.exe` 退出 6 秒后，自动卸载 `llama-server.exe` 释放显存、清理托盘图标并优雅退出自身。
+  - 端口原子单例锁，WPS 多进程并发拉起时仅保留 1 个后端实例。
 
 - **选中即处理（Selection-First UX）**：
   - 350ms 实时感应正文选区/表格单元格/光标所在段落，**零复制粘贴**；支持右键菜单与 Ribbon 选中直改。

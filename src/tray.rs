@@ -1,4 +1,28 @@
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::Arc;
+
+static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
+
+#[cfg(windows)]
+pub fn remove_tray_icon() {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::Shell::{Shell_NotifyIconW, NIM_DELETE, NOTIFYICONDATAW};
+    let raw = TRAY_HWND.swap(0, Ordering::SeqCst);
+    if raw != 0 {
+        unsafe {
+            let nid = NOTIFYICONDATAW {
+                cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                hWnd: HWND(raw as *mut core::ffi::c_void),
+                uID: 1,
+                ..Default::default()
+            };
+            let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn remove_tray_icon() {}
 
 #[cfg(windows)]
 pub fn is_wps_running() -> bool {
@@ -168,8 +192,10 @@ pub fn spawn_tray(on_unload: Arc<dyn Fn() + Send + Sync>, on_exit: Arc<dyn Fn() 
             Err(_) => return,
         };
 
+        TRAY_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
+
         let mut tip = [0u16; 128];
-        let tip_w = to_wide("wps-ai-kit v2.0 (127.0.0.1:18080)");
+        let tip_w = to_wide("wps-ai-kit v2.3 (跟随 WPS 自动启停)");
         let copy_len = tip_w.len().min(127);
         tip[..copy_len].copy_from_slice(&tip_w[..copy_len]);
 

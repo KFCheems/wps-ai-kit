@@ -675,7 +675,7 @@
       state.cfg = c;
       $('cfgProvider').value = c.provider || 'local';
       $('cfgIdleMin').value = c.idleUnloadMinutes || 5;
-      $('cfgWpsExit').checked = c.autoUnloadOnWpsExit !== false;
+      $('cfgAutoExit').checked = c.autoExitWithWps !== false;
       $('cfgPureMode').checked = c.pureMode !== false;
       $('cfgBaseUrl').value = (c.openai && c.openai.baseUrl) || '';
       $('cfgApiKey').value = (c.openai && c.openai.apiKey) || '';
@@ -696,7 +696,8 @@
       port: base.port || 18080,
       provider: $('cfgProvider').value,
       idleUnloadMinutes: Number($('cfgIdleMin').value) || 5,
-      autoUnloadOnWpsExit: $('cfgWpsExit').checked,
+      autoUnloadOnWpsExit: $('cfgAutoExit').checked,
+      autoExitWithWps: $('cfgAutoExit').checked,
       pureMode: $('cfgPureMode').checked,
       openai: {
         baseUrl: $('cfgBaseUrl').value.trim(),

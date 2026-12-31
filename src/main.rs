@@ -309,6 +309,7 @@ fn handle_request(mut req: Request, state: Arc<AppState>) {
         (Method::Post, "/shutdown") => {
             let cfg = load_config(&state.root_dir);
             stop_llama(&state.llama, cfg.local.llama_port);
+            tray::remove_tray_icon();
             respond_json(req, &origin, 200, json!({ "ok": true }));
             std::process::exit(0);
         }
@@ -473,8 +474,20 @@ fn handle_request(mut req: Request, state: Arc<AppState>) {
 }
 
 fn main() {
+    let follow_flag = std::env::args().any(|a| a == "--follow-wps");
     let root_dir = resolve_root_dir();
     let cfg = load_config(&root_dir);
+
+    // Bind port first as an atomic single-instance lock (instant silent exit if already running)
+    let bind_addr = format!("127.0.0.1:{}", cfg.port);
+    let server = match Server::http(&bind_addr) {
+        Ok(s) => s,
+        Err(_) => {
+            // Another instance is already serving on this port; exit cleanly
+            std::process::exit(0);
+        }
+    };
+
     let token = load_or_create_token(&root_dir);
     let state = Arc::new(AppState {
         root_dir: root_dir.clone(),
@@ -495,56 +508,56 @@ fn main() {
             Arc::new(move || {
                 let c = load_config(&st_e.root_dir);
                 stop_llama(&st_e.llama, c.local.llama_port);
+                tray::remove_tray_icon();
                 std::process::exit(0);
             }),
         );
     }
 
-    // Background idle VRAM + WPS-exit watcher
+    // Background lifecycle watcher: follow-WPS auto-exit + idle VRAM unload + Pure Mode guard
     let wd_state = Arc::clone(&state);
     thread::spawn(move || {
+        let mut seen_wps = tray::is_wps_running();
         let mut wps_absent_ticks: u32 = 0;
+        let mut startup_ticks: u32 = 0;
+        let mut pure_ticks: u32 = 0;
         loop {
-            thread::sleep(Duration::from_secs(15));
+            thread::sleep(Duration::from_secs(2));
+            startup_ticks = startup_ticks.saturating_add(1);
+            pure_ticks = pure_ticks.saturating_add(1);
             let cfg_now = load_config(&wd_state.root_dir);
-            if cfg_now.pure_mode {
+
+            if cfg_now.pure_mode && pure_ticks >= 7 {
+                pure_ticks = 0;
                 let _ = purify::kill_wps_bloat_processes();
             }
+
+            let wps_up = tray::is_wps_running();
+            if wps_up {
+                seen_wps = true;
+                wps_absent_ticks = 0;
+            } else {
+                wps_absent_ticks = wps_absent_ticks.saturating_add(1);
+            }
+
+            let should_follow = follow_flag || cfg_now.auto_exit_with_wps;
+            if should_follow && ((seen_wps && wps_absent_ticks >= 3) || (follow_flag && !seen_wps && startup_ticks >= 8)) {
+                stop_llama(&wd_state.llama, cfg_now.local.llama_port);
+                tray::remove_tray_icon();
+                log_line(&wd_state.root_dir, "auto-exited cleanly with WPS");
+                std::process::exit(0);
+            }
+
             let idle_secs = cfg_now.idle_unload_minutes.max(1) * 60;
             let last_used = wd_state.llama.lock().unwrap().last_used;
-            if last_used == 0 {
-                wps_absent_ticks = 0;
-                continue;
-            }
-            if now_secs().saturating_sub(last_used) >= idle_secs {
+            if last_used > 0 && now_secs().saturating_sub(last_used) >= idle_secs {
                 stop_llama(&wd_state.llama, cfg_now.local.llama_port);
                 log_line(&wd_state.root_dir, "auto-unloaded llama (idle)");
-                continue;
-            }
-            if cfg_now.auto_unload_on_wps_exit {
-                if tray::is_wps_running() {
-                    wps_absent_ticks = 0;
-                } else {
-                    wps_absent_ticks += 1;
-                    if wps_absent_ticks >= 4 {
-                        stop_llama(&wd_state.llama, cfg_now.local.llama_port);
-                        log_line(&wd_state.root_dir, "auto-unloaded llama (WPS exited)");
-                        wps_absent_ticks = 0;
-                    }
-                }
             }
         }
     });
 
-    let bind_addr = format!("127.0.0.1:{}", cfg.port);
-    let server = match Server::http(&bind_addr) {
-        Ok(s) => s,
-        Err(e) => {
-            log_line(&root_dir, &format!("bind {} failed: {}", bind_addr, e));
-            std::process::exit(1);
-        }
-    };
-    log_line(&root_dir, &format!("wps-ai-kit v{} listening on {}", VERSION, bind_addr));
+    log_line(&root_dir, &format!("wps-ai-kit v{} listening on {} (follow={})", VERSION, bind_addr, follow_flag));
 
     for req in server.incoming_requests() {
         let st = Arc::clone(&state);

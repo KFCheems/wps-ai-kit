@@ -205,7 +205,19 @@
       .catch(function (e) { setBar(label + '失败: ' + e.message); });
   }
 
-  window.OnAddinLoad = function () {};
+  function ensureBackendRunning() {
+    try {
+      fetch(BASE + '/health').catch(function () {
+        try {
+          if (window.WPS_AI_EXE && window.Application && window.Application.OAAssist && window.Application.OAAssist.ShellExecute) {
+            window.Application.OAAssist.ShellExecute(window.WPS_AI_EXE, '--follow-wps');
+          }
+        } catch (e) {}
+      });
+    } catch (e) {}
+  }
+
+  window.OnAddinLoad = function () { ensureBackendRunning(); };
   window.GetImage = function () { return 'images/icon.svg'; };
   window.OnOpenTaskPane = function () { openTaskPane(); };
 
