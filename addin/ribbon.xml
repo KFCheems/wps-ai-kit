@@ -3,6 +3,7 @@
     <tabs>
       <tab id="tabWpsAiKit" label="WPS AI Kit">
         <group id="grpPanel" label="工作台">
+          <button id="btnInline" label="原地浮窗" size="large" onAction="OnOpenInline" getImage="GetImage"/>
           <button id="btnOpenPane" label="AI 侧边栏" size="large" onAction="OnOpenTaskPane" getImage="GetImage"/>
         </group>
         <group id="grpWriter" label="选中直改">
@@ -29,6 +30,7 @@
   <contextMenus>
     <contextMenu idMso="ContextMenuText">
       <menu id="ctxWpsAiKit" label="WPS AI Kit" insertBeforeMso="Cut">
+        <button id="ctxInline" label="原地浮窗改写 (Tab 接受)" onAction="OnOpenInline"/>
         <button id="ctxPolish" label="修订润色" onAction="OnTrackPolish"/>
         <button id="ctxShorten" label="精简压缩" onAction="OnTrackShorten"/>
         <button id="ctxTranslate" label="一键翻译" onAction="OnQuickTranslate"/>

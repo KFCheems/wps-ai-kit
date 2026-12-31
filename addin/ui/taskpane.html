@@ -80,7 +80,8 @@
 
   <div class="tabs">
     <div class="tab active" data-tab="ai">AI 助手</div>
-    <div class="tab" data-tab="vision">视觉 / OCR</div>
+    <div class="tab" data-tab="audit">体检/联动</div>
+    <div class="tab" data-tab="vision">视觉/OCR</div>
     <div class="tab" data-tab="presets">技能包</div>
     <div class="tab" data-tab="settings">设置</div>
   </div>
@@ -101,7 +102,7 @@
 
     <div class="card">
       <div class="row">
-        <input id="customPrompt" placeholder="对选中内容下指令，Enter 直接执行..." style="flex:1">
+        <input id="customPrompt" placeholder="对选中内容下指令（支持 @文件名），Enter 直接执行..." style="flex:1">
         <button id="btnRunCmd" class="primary">执行</button>
         <button id="btnStop" class="danger" style="display:none">停止</button>
       </div>
@@ -157,7 +158,33 @@
     </div>
   </div>
 
-  <!-- TAB 2: VISION / OCR -->
+  <!-- TAB 2: DETERMINISTIC AUDIT & PROJECT WORKSPACE -->
+  <div id="tab-audit" class="panel">
+    <div class="card">
+      <div class="row">
+        <button class="primary" id="btnRunAudit">全篇数学/表格/格式体检 (0ms)</button>
+        <button id="btnAuditComment">全部写批注</button>
+        <button id="btnFixPunct">一键修标点</button>
+      </div>
+      <div id="auditStatus" class="status"></div>
+      <div id="auditList" class="review-list" style="margin-top:6px"></div>
+    </div>
+
+    <div class="card">
+      <div class="row">
+        <input id="wsPath" placeholder="项目文件夹路径（挂载后可用 @文件名 引用）" style="flex:1">
+        <button class="primary sm" id="btnOpenWs">索引项目</button>
+      </div>
+      <div id="wsFiles" class="row" style="margin:4px 0"></div>
+      <div class="row">
+        <button id="btnSyncCheck" class="sm">Excel ↔ Word 数值联动核对</button>
+      </div>
+      <div id="wsStatus" class="status"></div>
+      <div id="syncList" class="review-list" style="margin-top:6px"></div>
+    </div>
+  </div>
+
+  <!-- TAB 3: VISION / OCR -->
   <div id="tab-vision" class="panel">
     <div class="card">
       <div class="row">
@@ -197,8 +224,9 @@
         <div class="field">
           <label>模型引擎</label>
           <select id="cfgProvider">
-            <option value="local">本地 llama.cpp</option>
-            <option value="openai">云端 OpenAI 兼容 API</option>
+            <option value="auto">智能分流（轻任务本地 / 重任务云端）</option>
+            <option value="local">仅本地 llama.cpp</option>
+            <option value="openai">仅云端 OpenAI 兼容 API</option>
           </select>
         </div>
         <div class="field">
@@ -209,7 +237,9 @@
       <div class="row" style="margin-top:6px">
         <label class="chk"><input type="checkbox" id="cfgAutoExit" checked>跟随 WPS 自动启停（关闭 WPS 后自动退出并释放显存）</label>
         <label class="chk"><input type="checkbox" id="cfgPureMode" checked>持续守护洁净 WPS（自动清理云/推送进程）</label>
+        <label class="chk"><input type="checkbox" id="cfgPrivacyMask" checked>外发云端 API 自动脱敏（手机号/身份证/邮箱/涉密词，回传自动还原）</label>
       </div>
+      <div class="field" style="margin-top:6px"><label>自定义脱敏词（逗号分隔，如项目名、客户名）</label><input id="cfgPrivacyTerms" placeholder="瑞丽珠宝, 某某公司"></div>
     </div>
 
     <div class="card">

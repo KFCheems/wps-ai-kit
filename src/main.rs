@@ -1,14 +1,18 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod ai;
+mod audit;
 mod config;
 mod ocr;
 mod presets;
+mod privacy;
 mod purify;
 mod rag;
 mod tray;
+mod workspace;
 
 use ai::{llama_health, now_secs, run_ai_stream, run_ai_sync, run_vision, stop_llama, test_ai_connection, AiReq, LlamaState};
+use audit::{run_deterministic_audit, AuditReq};
 use base64::Engine;
 use config::{load_config, save_config, AppConfig};
 use ocr::{clipboard_image_as_data_url, ocr_clipboard_native, ocr_file_native, ALLOWED_EXTS};
@@ -22,6 +26,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
+use workspace::{cross_check_excel_to_word, index_workspace, retrieve_at_mentions, WorkspaceState};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
@@ -31,6 +36,7 @@ struct AppState {
     token: String,
     llama: Arc<Mutex<LlamaState>>,
     refs: Mutex<Vec<RefDoc>>,
+    ws: Mutex<WorkspaceState>,
 }
 
 fn resolve_root_dir() -> PathBuf {
@@ -416,6 +422,55 @@ fn handle_request(mut req: Request, state: Arc<AppState>) {
                 Err(e) => respond_json(req, &origin, 500, json!({ "error": e })),
             }
         }
+        (Method::Post, "/audit") => {
+            let body = match read_json_body(&mut req) {
+                Ok(v) => v,
+                Err(e) => {
+                    respond_json(req, &origin, 400, json!({ "error": e }));
+                    return;
+                }
+            };
+            let audit_req: AuditReq = match serde_json::from_value(body) {
+                Ok(r) => r,
+                Err(e) => {
+                    respond_json(req, &origin, 400, json!({ "error": format!("体检参数错误: {}", e) }));
+                    return;
+                }
+            };
+            respond_json(req, &origin, 200, run_deterministic_audit(&audit_req));
+        }
+        (Method::Post, "/workspace/open") => {
+            let body = match read_json_body(&mut req) {
+                Ok(v) => v,
+                Err(e) => {
+                    respond_json(req, &origin, 400, json!({ "error": e }));
+                    return;
+                }
+            };
+            let p_str = body["path"].as_str().unwrap_or("").trim().trim_matches('"').trim_matches('\'');
+            match index_workspace(Path::new(p_str)) {
+                Ok(ws_new) => {
+                    let count = ws_new.summaries.len();
+                    let summaries = ws_new.summaries.clone();
+                    let root_str = ws_new.root.as_ref().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+                    *state.ws.lock().unwrap() = ws_new;
+                    log_line(&state.root_dir, &format!("workspace indexed {} files from {}", count, root_str));
+                    respond_json(req, &origin, 200, json!({ "ok": true, "root": root_str, "files": summaries }));
+                }
+                Err(e) => respond_json(req, &origin, 400, json!({ "error": e })),
+            }
+        }
+        (Method::Get, "/workspace/files") => {
+            let g = state.ws.lock().unwrap();
+            let root_str = g.root.as_ref().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+            respond_json(req, &origin, 200, json!({ "ok": true, "root": root_str, "files": g.summaries }));
+        }
+        (Method::Post, "/workspace/sync-check") => {
+            let body = read_json_body(&mut req).unwrap_or_else(|_| json!({}));
+            let word_text = body["text"].as_str().unwrap_or("");
+            let g = state.ws.lock().unwrap();
+            respond_json(req, &origin, 200, cross_check_excel_to_word(&g, word_text));
+        }
         (Method::Post, "/ai") => {
             let body = match read_json_body(&mut req) {
                 Ok(v) => v,
@@ -431,8 +486,13 @@ fn handle_request(mut req: Request, state: Arc<AppState>) {
                     return;
                 }
             };
-            let refs_snap = state.refs.lock().unwrap().clone();
-            match run_ai_sync(&state.root_dir, &state.llama, &refs_snap, &ai_req) {
+            let mut refs_snap = state.refs.lock().unwrap().clone();
+            let at_ctx = {
+                let ws_g = state.ws.lock().unwrap();
+                refs_snap.extend(ws_g.docs.clone());
+                retrieve_at_mentions(&ws_g, &format!("{} {}", ai_req.prompt, ai_req.text), 2400)
+            };
+            match run_ai_sync(&state.root_dir, &state.llama, &refs_snap, &at_ctx, &ai_req) {
                 Ok(v) => respond_json(req, &origin, 200, v),
                 Err(e) => respond_json(req, &origin, 500, json!({ "error": e })),
             }
@@ -452,11 +512,17 @@ fn handle_request(mut req: Request, state: Arc<AppState>) {
                     return;
                 }
             };
-            let refs_snap = state.refs.lock().unwrap().clone();
+            let mut refs_snap = state.refs.lock().unwrap().clone();
+            let at_ctx = {
+                let ws_g = state.ws.lock().unwrap();
+                refs_snap.extend(ws_g.docs.clone());
+                retrieve_at_mentions(&ws_g, &format!("{} {}", ai_req.prompt, ai_req.text), 2400)
+            };
             let reader = run_ai_stream(
                 state.root_dir.clone(),
                 Arc::clone(&state.llama),
                 refs_snap,
+                at_ctx,
                 ai_req,
             );
             let mut resp = Response::new(StatusCode(200), vec![], reader, None, None);
@@ -494,6 +560,7 @@ fn main() {
         token,
         llama: Arc::new(Mutex::new(LlamaState::default())),
         refs: Mutex::new(Vec::new()),
+        ws: Mutex::new(WorkspaceState::default()),
     });
 
     // Native Win32 system tray icon + right-click menu

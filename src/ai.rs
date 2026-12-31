@@ -1,5 +1,6 @@
 use crate::config::{load_config, resolve_path, AppConfig, LocalCfg};
 use crate::ocr::is_cjk;
+use crate::privacy::mask_sensitive;
 use crate::rag::{retrieve_context, RefDoc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -228,8 +229,20 @@ fn resolve_endpoint(
     llama: &Mutex<LlamaState>,
     cfg: &AppConfig,
     is_vision: bool,
+    task: &str,
 ) -> Result<(String, Option<String>, String, String), String> {
-    if cfg.provider == "openai" && !cfg.openai.base_url.is_empty() && !cfg.openai.model.is_empty() {
+    let has_cloud = !cfg.openai.base_url.is_empty() && !cfg.openai.model.is_empty();
+    let use_cloud = match cfg.provider.as_str() {
+        "openai" => has_cloud,
+        "auto" => {
+            // Smart auto-routing: heavy semantic/vision tasks -> cloud if configured; light/private tasks -> local
+            let heavy = is_vision || matches!(task, "review" | "expand" | "et_table" | "wpp_notes");
+            heavy && has_cloud
+        }
+        _ => false,
+    };
+
+    if use_cloud {
         let base = cfg.openai.base_url.trim_end_matches('/');
         let url = if base.ends_with("/chat/completions") {
             base.to_string()
@@ -292,6 +305,7 @@ pub fn run_ai_sync(
     root: &Path,
     llama: &Mutex<LlamaState>,
     refs: &[RefDoc],
+    extra_ctx: &str,
     req: &AiReq,
 ) -> Result<Value, String> {
     if req.text.trim().is_empty() && req.messages.is_empty() {
@@ -303,13 +317,36 @@ pub fn run_ai_sync(
     } else {
         req.messages.last().map(|m| m.content.as_str()).unwrap_or("")
     };
-    let rag_ctx = if req.use_refs {
-        retrieve_context(refs, query_str, 3, 2400)
+    let mut rag_ctx = if req.use_refs {
+        retrieve_context(refs, query_str, 3, 2200)
     } else {
         String::new()
     };
-    let (url, auth, model, backend) = resolve_endpoint(root, llama, &cfg, false)?;
-    let msgs = build_messages(req, &rag_ctx);
+    if !extra_ctx.trim().is_empty() {
+        if !rag_ctx.is_empty() {
+            rag_ctx.push_str("\n\n");
+        }
+        rag_ctx.push_str(extra_ctx);
+    }
+    let (url, auth, model, backend) = resolve_endpoint(root, llama, &cfg, false, &req.task)?;
+    let mut msgs = build_messages(req, &rag_ctx);
+
+    let is_cloud = backend.starts_with("openai:");
+    let mask_map = if is_cloud && cfg.privacy_mask {
+        let mut combined_map = None;
+        for m in msgs.iter_mut() {
+            if let Some(c) = m.get("content").and_then(|v| v.as_str()) {
+                let (masked, mp) = mask_sensitive(c, &cfg.privacy_terms);
+                m["content"] = json!(masked);
+                if mp.count() > 0 {
+                    combined_map = Some(mp);
+                }
+            }
+        }
+        combined_map
+    } else {
+        None
+    };
 
     let agent = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(240))
@@ -330,11 +367,14 @@ pub fn run_ai_sync(
         llama.lock().unwrap().last_used = now_secs();
     }
     let j: Value = resp.into_json().map_err(|e| format!("响应解析失败: {}", e))?;
-    let text = j["choices"][0]["message"]["content"]
+    let mut text = j["choices"][0]["message"]["content"]
         .as_str()
         .unwrap_or("")
         .trim()
         .to_string();
+    if let Some(mp) = mask_map {
+        text = mp.restore(&text);
+    }
     if text.is_empty() {
         return Err("模型未返回内容".into());
     }
@@ -379,6 +419,7 @@ pub fn run_ai_stream(
     root: std::path::PathBuf,
     llama: Arc<Mutex<LlamaState>>,
     refs: Vec<RefDoc>,
+    extra_ctx: String,
     req: AiReq,
 ) -> ChannelReader {
     let (tx, rx) = mpsc::channel::<Vec<u8>>();
@@ -398,12 +439,18 @@ pub fn run_ai_stream(
         } else {
             req.messages.last().map(|m| m.content.as_str()).unwrap_or("")
         };
-        let rag_ctx = if req.use_refs {
-            retrieve_context(&refs, query_str, 3, 2400)
+        let mut rag_ctx = if req.use_refs {
+            retrieve_context(&refs, query_str, 3, 2200)
         } else {
             String::new()
         };
-        let (url, auth, model, backend) = match resolve_endpoint(&root, &llama, &cfg, false) {
+        if !extra_ctx.trim().is_empty() {
+            if !rag_ctx.is_empty() {
+                rag_ctx.push_str("\n\n");
+            }
+            rag_ctx.push_str(&extra_ctx);
+        }
+        let (url, auth, model, backend) = match resolve_endpoint(&root, &llama, &cfg, false, &req.task) {
             Ok(x) => x,
             Err(e) => {
                 let _ = send_evt(json!({"error": e}));
@@ -411,7 +458,16 @@ pub fn run_ai_stream(
             }
         };
         let _ = send_evt(json!({"meta": {"backend": backend}}));
-        let msgs = build_messages(&req, &rag_ctx);
+        let mut msgs = build_messages(&req, &rag_ctx);
+        let is_cloud = backend.starts_with("openai:");
+        if is_cloud && cfg.privacy_mask {
+            for m in msgs.iter_mut() {
+                if let Some(c) = m.get("content").and_then(|v| v.as_str()) {
+                    let (masked, _) = mask_sensitive(c, &cfg.privacy_terms);
+                    m["content"] = json!(masked);
+                }
+            }
+        }
 
         let agent = ureq::AgentBuilder::new()
             .timeout(Duration::from_secs(240))
@@ -478,7 +534,7 @@ pub fn run_vision(
     extra_prompt: &str,
 ) -> Result<Value, String> {
     let cfg = load_config(root);
-    let (url, auth, model, backend) = resolve_endpoint(root, llama, &cfg, true)?;
+    let (url, auth, model, backend) = resolve_endpoint(root, llama, &cfg, true, "vision")?;
     let instruction = match mode {
         "table" => "提取图片中的完整表格，严格只输出 JSON：{\"headers\":[\"列1\",\"列2\"],\"rows\":[[\"值1\",\"值2\"]]}。不要输出 Markdown 代码块或任何解释。".to_string(),
         "formula" => "识别图片中的所有数学/化学公式，只输出干净的标准 LaTeX（多个公式按行分隔），不要任何多余解释。".to_string(),
@@ -548,7 +604,7 @@ pub fn test_ai_connection(root: &Path, llama: &Mutex<LlamaState>) -> Result<Valu
         use_refs: false,
         messages: Vec::new(),
     };
-    let res = run_ai_sync(root, llama, &[], &req)?;
+    let res = run_ai_sync(root, llama, &[], "", &req)?;
     let ms = t0.elapsed().as_millis() as u64;
     Ok(json!({
         "ok": true,

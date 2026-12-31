@@ -293,11 +293,39 @@
   }
 
   // ---- Writeback Bridges (Range-Safe!) ----
+  function captureStyleDna(rng) {
+    var dna = {};
+    try {
+      dna.name = rng.Font.Name;
+      dna.nameFE = rng.Font.NameFarEast;
+      dna.size = rng.Font.Size;
+      dna.bold = rng.Font.Bold;
+      dna.color = rng.Font.Color;
+    } catch (e) {}
+    return dna;
+  }
+
+  function applyStyleDna(rng, dna) {
+    if (!dna) return;
+    try {
+      if (dna.name) rng.Font.Name = dna.name;
+      if (dna.nameFE) rng.Font.NameFarEast = dna.nameFE;
+      if (dna.size) rng.Font.Size = dna.size;
+      if (dna.bold != null) rng.Font.Bold = dna.bold;
+      if (dna.color != null) rng.Font.Color = dna.color;
+    } catch (e) {}
+  }
+
   function applyWriterText(text, mode) {
     var app = window.Application;
     var doc = app && app.ActiveDocument;
     if (!doc) { setStatus('aiStatus', '未检测到 WPS 文字文档', 'err'); return; }
     var tgt = state.lockedTarget || state.liveTarget;
+    var dna = null;
+    try {
+      var origRng = (tgt && tgt.start != null && tgt.end != null) ? doc.Range(tgt.start, tgt.end) : app.Selection.Range;
+      dna = captureStyleDna(origRng);
+    } catch (e) {}
     var prevTrack = false;
     if (mode === 'track') {
       try { prevTrack = !!doc.TrackRevisions; doc.TrackRevisions = true; } catch (e) {}
@@ -314,12 +342,12 @@
       } else if (tgt && tgt.start != null && tgt.end != null && tgt.kind !== 'full') {
         var rng = doc.Range(tgt.start, tgt.end);
         rng.Text = out;
-        // Update locked range end so subsequent replace works cleanly
+        applyStyleDna(doc.Range(tgt.start, tgt.start + out.length), dna);
         state.lockedTarget = { app: 'wps', kind: tgt.kind, text: out, start: tgt.start, end: tgt.start + out.length, inTable: tgt.inTable, label: tgt.label };
       } else if (app.Selection) {
         app.Selection.Text = out;
       }
-      setStatus('aiStatus', mode === 'track' ? '已按修订模式原位写回（可点“撤销”）' : '已写入文档', 'ok');
+      setStatus('aiStatus', mode === 'track' ? '已按修订模式原位写回（继承原样式）' : '已写入文档', 'ok');
     } catch (e) {
       setStatus('aiStatus', '写入失败: ' + e.message, 'err');
     } finally {
@@ -677,6 +705,8 @@
       $('cfgIdleMin').value = c.idleUnloadMinutes || 5;
       $('cfgAutoExit').checked = c.autoExitWithWps !== false;
       $('cfgPureMode').checked = c.pureMode !== false;
+      $('cfgPrivacyMask').checked = c.privacyMask !== false;
+      $('cfgPrivacyTerms').value = Array.isArray(c.privacyTerms) ? c.privacyTerms.join(', ') : '';
       $('cfgBaseUrl').value = (c.openai && c.openai.baseUrl) || '';
       $('cfgApiKey').value = (c.openai && c.openai.apiKey) || '';
       $('cfgModel').value = (c.openai && c.openai.model) || '';
@@ -699,6 +729,8 @@
       autoUnloadOnWpsExit: $('cfgAutoExit').checked,
       autoExitWithWps: $('cfgAutoExit').checked,
       pureMode: $('cfgPureMode').checked,
+      privacyMask: $('cfgPrivacyMask').checked,
+      privacyTerms: $('cfgPrivacyTerms').value.split(/[,，]/).map(function (s) { return s.trim(); }).filter(Boolean),
       openai: {
         baseUrl: $('cfgBaseUrl').value.trim(),
         apiKey: $('cfgApiKey').value.trim(),
@@ -937,10 +969,185 @@
     catch (e) { setStatus('purifyStatus', '恢复失败: ' + e.message, 'err'); }
   };
 
+  // ---- v3.0 Deterministic Audit & Project Workspace ----
+  var lastAuditIssues = [];
+
+  function extractAllWordTables() {
+    var tablesOut = [];
+    try {
+      var doc = window.Application && window.Application.ActiveDocument;
+      if (!doc || !doc.Tables) return tablesOut;
+      var tCount = Math.min(doc.Tables.Count, 30);
+      for (var t = 1; t <= tCount; t++) {
+        var tbl = doc.Tables.Item(t);
+        var rows = [];
+        var rCount = Math.min(tbl.Rows.Count, 120);
+        var cCount = Math.min(tbl.Columns.Count, 16);
+        for (var r = 1; r <= rCount; r++) {
+          var rowVals = [];
+          for (var c = 1; c <= cCount; c++) {
+            try { rowVals.push(cleanWpsText(tbl.Cell(r, c).Range.Text)); }
+            catch (e) { rowVals.push(''); }
+          }
+          rows.push(rowVals);
+        }
+        tablesOut.push(rows);
+      }
+    } catch (e) {}
+    return tablesOut;
+  }
+
+  function jumpToQuote(q) {
+    try {
+      var doc = window.Application && window.Application.ActiveDocument;
+      if (!doc || !q) return;
+      var rng = doc.Content.Duplicate;
+      rng.Find.ClearFormatting();
+      rng.Find.Text = String(q);
+      if (rng.Find.Execute()) rng.Select();
+    } catch (e) {}
+  }
+
+  $('btnRunAudit').onclick = async function () {
+    var doc = window.Application && window.Application.ActiveDocument;
+    if (!doc) { setStatus('auditStatus', '未检测到活动 WPS 文字文档', 'err'); return; }
+    setStatus('auditStatus', 'Rust 确定性扫描中...');
+    try {
+      var text = cleanWpsText(doc.Content.Text);
+      var tables = extractAllWordTables();
+      var res = await apiPost('/audit', { text: text, tables: tables });
+      lastAuditIssues = res.issues || [];
+      var box = $('auditList');
+      box.innerHTML = '';
+      for (var i = 0; i < lastAuditIssues.length; i++) {
+        (function (it) {
+          var div = document.createElement('div');
+          div.className = 'review-item';
+          if (it.severity === 'error') {
+            div.style.borderColor = '#fca5a5';
+            div.style.background = '#fef2f2';
+          }
+          div.innerHTML =
+            '<div class="review-quote">[' + (it.severity === 'error' ? '错误' : '提醒') + '] 「' + escapeHtml(it.quote || it.category) + '」</div>' +
+            '<div class="review-issue">' + escapeHtml(it.message) + '</div>' +
+            '<div class="review-sugg">建议：' + escapeHtml(it.suggestion) + '</div>';
+          div.onclick = function () { jumpToQuote(it.quote); };
+          box.appendChild(div);
+        })(lastAuditIssues[i]);
+      }
+      setStatus('auditStatus', '扫描 ' + (res.tableCount || 0) + ' 个表格：发现 ' + (res.errorCount || 0) + ' 处数值/结构错误，' + (res.warnCount || 0) + ' 处规范提醒', (res.errorCount || 0) > 0 ? 'err' : 'ok');
+    } catch (e) {
+      setStatus('auditStatus', '体检失败: ' + e.message, 'err');
+    }
+  };
+
+  $('btnAuditComment').onclick = function () {
+    if (!lastAuditIssues.length) { setStatus('auditStatus', '请先运行体检', 'err'); return; }
+    var mapped = lastAuditIssues.map(function (it) {
+      return { quote: it.quote, issue: it.message, suggestion: it.suggestion };
+    });
+    var n = applyWriterComments(mapped);
+    setStatus('auditStatus', '已写入 ' + n + ' 条体检批注', 'ok');
+  };
+
+  $('btnFixPunct').onclick = function () {
+    try {
+      var doc = window.Application && window.Application.ActiveDocument;
+      if (!doc) return;
+      var pairs = [['。。', '。'], ['，，', '，'], ['、、', '、']];
+      var fixed = 0;
+      for (var i = 0; i < pairs.length; i++) {
+        var rng = doc.Content.Duplicate;
+        rng.Find.ClearFormatting();
+        rng.Find.Text = pairs[i][0];
+        rng.Find.Replacement.Text = pairs[i][1];
+        if (rng.Find.Execute(undefined, false, false, false, false, false, true, 1, false, pairs[i][1], 2)) fixed++;
+      }
+      setStatus('auditStatus', '已执行重复标点一键清理', 'ok');
+    } catch (e) {
+      setStatus('auditStatus', '清理失败: ' + e.message, 'err');
+    }
+  };
+
+  function renderWorkspaceFiles(files) {
+    var box = $('wsFiles');
+    box.innerHTML = '';
+    for (var i = 0; i < (files || []).length; i++) {
+      (function (f) {
+        var sp = document.createElement('span');
+        sp.className = 'chip';
+        sp.style.cursor = 'pointer';
+        sp.textContent = '@' + f.name;
+        sp.title = '点击插入 @引用到指令栏';
+        sp.onclick = function () {
+          switchTab('ai');
+          $('customPrompt').value = ('@' + f.name + ' ' + $('customPrompt').value).trim();
+          $('customPrompt').focus();
+        };
+        box.appendChild(sp);
+      })(files[i]);
+    }
+  }
+
+  async function loadWorkspaceFiles() {
+    try {
+      var j = await apiGet('/workspace/files');
+      if (j.root) $('wsPath').value = j.root;
+      renderWorkspaceFiles(j.files || []);
+    } catch (e) {}
+  }
+
+  $('btnOpenWs').onclick = async function () {
+    var p = $('wsPath').value.trim();
+    if (!p) {
+      try {
+        var docPath = window.Application && window.Application.ActiveDocument && window.Application.ActiveDocument.Path;
+        if (docPath) { p = docPath; $('wsPath').value = p; }
+      } catch (e) {}
+    }
+    if (!p) { setStatus('wsStatus', '请输入项目目录路径', 'err'); return; }
+    setStatus('wsStatus', '正在索引项目文件夹...');
+    try {
+      var j = await apiPost('/workspace/open', { path: p });
+      renderWorkspaceFiles(j.files || []);
+      setStatus('wsStatus', '已索引 ' + (j.files || []).length + ' 个文档（点击标签可插入 @引用）', 'ok');
+    } catch (e) {
+      setStatus('wsStatus', '索引失败: ' + e.message, 'err');
+    }
+  };
+
+  $('btnSyncCheck').onclick = async function () {
+    var doc = window.Application && window.Application.ActiveDocument;
+    if (!doc) { setStatus('wsStatus', '请先打开需要核对的 Word 文档', 'err'); return; }
+    setStatus('wsStatus', '正在交叉比对工作区 Excel 与当前 Word...');
+    try {
+      var j = await apiPost('/workspace/sync-check', { text: cleanWpsText(doc.Content.Text) });
+      var list = j.mismatches || [];
+      var box = $('syncList');
+      box.innerHTML = '';
+      for (var i = 0; i < list.length; i++) {
+        (function (m) {
+          var div = document.createElement('div');
+          div.className = 'review-item';
+          div.innerHTML =
+            '<div class="review-quote">[' + escapeHtml(m.sourceFile) + '] ' + escapeHtml(m.item) + '</div>' +
+            '<div class="review-issue">Excel 数值：' + escapeHtml(m.excelValue) + ' · Word 片段未匹配</div>' +
+            '<div class="review-sugg">' + escapeHtml(m.wordExcerpt) + '</div>';
+          div.onclick = function () { jumpToQuote(m.item); };
+          box.appendChild(div);
+        })(list[i]);
+      }
+      setStatus('wsStatus', '共核对 ' + (j.checkedItems || 0) + ' 项：发现 ' + list.length + ' 处数值差异', list.length > 0 ? 'err' : 'ok');
+    } catch (e) {
+      setStatus('wsStatus', '核对失败: ' + e.message, 'err');
+    }
+  };
+
   refreshHealth();
   pollSelection();
   loadPresets();
   loadRefs();
+  loadWorkspaceFiles();
   loadConfig();
   refreshPurifyStatus();
   setInterval(pollSelection, 350);

@@ -1,10 +1,12 @@
 {
   "port": 18080,
-  "provider": "local",
+  "provider": "auto",
   "idleUnloadMinutes": 5,
   "autoUnloadOnWpsExit": true,
   "autoExitWithWps": true,
   "pureMode": true,
+  "privacyMask": true,
+  "privacyTerms": [],
   "openai": {
     "baseUrl": "",
     "apiKey": "",

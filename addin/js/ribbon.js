@@ -220,6 +220,14 @@
   window.OnAddinLoad = function () { ensureBackendRunning(); };
   window.GetImage = function () { return 'images/icon.svg'; };
   window.OnOpenTaskPane = function () { openTaskPane(); };
+  window.OnOpenInline = function () {
+    try {
+      var url = GetUrlPath() + '/ui/inline.html';
+      window.Application.ShowDialog(url, 'WPS AI 原地改写', 540, 290, false);
+    } catch (e) {
+      openTaskPane();
+    }
+  };
 
   window.OnTrackPolish = function () { runQuickWriter('polish', true, '修订润色'); };
   window.OnTrackShorten = function () { runQuickWriter('shorten', true, '精简压缩'); };

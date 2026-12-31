@@ -78,6 +78,10 @@ pub struct AppConfig {
     pub auto_exit_with_wps: bool,
     #[serde(default = "default_pure_mode")]
     pub pure_mode: bool,
+    #[serde(default = "default_privacy_mask")]
+    pub privacy_mask: bool,
+    #[serde(default)]
+    pub privacy_terms: Vec<String>,
     #[serde(default)]
     pub openai: OpenAiCfg,
     #[serde(default)]
@@ -90,6 +94,7 @@ fn default_idle_min() -> u64 { 5 }
 fn default_auto_unload_on_wps_exit() -> bool { true }
 fn default_auto_exit_with_wps() -> bool { true }
 fn default_pure_mode() -> bool { true }
+fn default_privacy_mask() -> bool { true }
 
 impl Default for AppConfig {
     fn default() -> Self {
@@ -100,6 +105,8 @@ impl Default for AppConfig {
             auto_unload_on_wps_exit: default_auto_unload_on_wps_exit(),
             auto_exit_with_wps: default_auto_exit_with_wps(),
             pure_mode: default_pure_mode(),
+            privacy_mask: default_privacy_mask(),
+            privacy_terms: Vec::new(),
             openai: OpenAiCfg::default(),
             local: LocalCfg::default(),
         }
