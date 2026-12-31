@@ -74,6 +74,8 @@ pub struct AppConfig {
     pub idle_unload_minutes: u64,
     #[serde(default = "default_auto_unload_on_wps_exit")]
     pub auto_unload_on_wps_exit: bool,
+    #[serde(default = "default_pure_mode")]
+    pub pure_mode: bool,
     #[serde(default)]
     pub openai: OpenAiCfg,
     #[serde(default)]
@@ -84,6 +86,7 @@ fn default_port() -> u16 { 18080 }
 fn default_provider() -> String { "local".into() }
 fn default_idle_min() -> u64 { 5 }
 fn default_auto_unload_on_wps_exit() -> bool { true }
+fn default_pure_mode() -> bool { true }
 
 impl Default for AppConfig {
     fn default() -> Self {
@@ -92,6 +95,7 @@ impl Default for AppConfig {
             provider: default_provider(),
             idle_unload_minutes: default_idle_min(),
             auto_unload_on_wps_exit: default_auto_unload_on_wps_exit(),
+            pure_mode: default_pure_mode(),
             openai: OpenAiCfg::default(),
             local: LocalCfg::default(),
         }

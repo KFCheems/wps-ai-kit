@@ -171,7 +171,16 @@
       </div>
       <div class="row" style="margin-top:6px">
         <label class="chk"><input type="checkbox" id="cfgWpsExit" checked>WPS 退出 60 秒自动释放本地显存</label>
+        <label class="chk"><input type="checkbox" id="cfgPureMode" checked>持续守护洁净 WPS（自动清理云/推送进程）</label>
       </div>
+    </div>
+
+    <div class="card">
+      <div class="row">
+        <button class="primary" id="btnPurifyApply">一键开启洁净 WPS（纯离线）</button>
+        <button id="btnPurifyRestore">恢复默认</button>
+      </div>
+      <div id="purifyStatus" class="status"></div>
     </div>
 
     <div class="card">

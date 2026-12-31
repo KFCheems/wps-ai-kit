@@ -18,7 +18,8 @@
           <button id="btnClipOcr" label="剪贴板 OCR" size="large" onAction="OnClipboardOcr" getImage="GetImage"/>
           <button id="btnVisionTable" label="截图转表格" size="large" onAction="OnVisionTable" getImage="GetImage"/>
         </group>
-        <group id="grpSys" label="模型">
+        <group id="grpSys" label="模型 / 洁净">
+          <button id="btnPurify" label="洁净 WPS" size="large" onAction="OnPurifyWps" getImage="GetImage"/>
           <button id="btnUnload" label="释放显存" size="large" onAction="OnUnloadModel" getImage="GetImage"/>
         </group>
       </tab>

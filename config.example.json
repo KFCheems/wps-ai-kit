@@ -3,6 +3,7 @@
   "provider": "local",
   "idleUnloadMinutes": 5,
   "autoUnloadOnWpsExit": true,
+  "pureMode": true,
   "openai": {
     "baseUrl": "",
     "apiKey": "",

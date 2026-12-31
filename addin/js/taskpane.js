@@ -484,6 +484,7 @@
       $('cfgProvider').value = c.provider || 'local';
       $('cfgIdleMin').value = c.idleUnloadMinutes || 5;
       $('cfgWpsExit').checked = c.autoUnloadOnWpsExit !== false;
+      $('cfgPureMode').checked = c.pureMode !== false;
       $('cfgBaseUrl').value = (c.openai && c.openai.baseUrl) || '';
       $('cfgApiKey').value = (c.openai && c.openai.apiKey) || '';
       $('cfgModel').value = (c.openai && c.openai.model) || '';
@@ -504,6 +505,7 @@
       provider: $('cfgProvider').value,
       idleUnloadMinutes: Number($('cfgIdleMin').value) || 5,
       autoUnloadOnWpsExit: $('cfgWpsExit').checked,
+      pureMode: $('cfgPureMode').checked,
       openai: {
         baseUrl: $('cfgBaseUrl').value.trim(),
         apiKey: $('cfgApiKey').value.trim(),
@@ -734,9 +736,45 @@
     }
   };
 
+  async function refreshPurifyStatus() {
+    try {
+      var st = await apiGet('/purify/status');
+      var parts = [];
+      parts.push(st.telemetryDisabled ? '遥测已关' : '遥测开启');
+      parts.push(st.docerMallDisabled ? '推广已关' : '推广开启');
+      parts.push('离线规则 ' + (st.firewallRules || 0) + ' 条');
+      parts.push('伴生进程 ' + (st.runningBloatProcs || 0));
+      setStatus('purifyStatus', parts.join(' · '), st.firewallRules > 0 ? 'ok' : '');
+    } catch (e) {}
+  }
+
+  $('btnPurifyApply').onclick = async function () {
+    setStatus('purifyStatus', '正在应用洁净 WPS...');
+    try {
+      var j = await apiPost('/purify/apply', { blockOutbound: true });
+      var msg = '已生效（清理进程 ' + (j.killedBloatProcs || 0) + '，离线规则 ' + (j.firewallRulesAdded || 0) + '）';
+      if (j.firewallNeedsAdmin) msg += ' · 需管理员权限写入防火墙';
+      setStatus('purifyStatus', msg, 'ok');
+      refreshPurifyStatus();
+    } catch (e) {
+      setStatus('purifyStatus', '失败: ' + e.message, 'err');
+    }
+  };
+  $('btnPurifyRestore').onclick = async function () {
+    setStatus('purifyStatus', '正在恢复...');
+    try {
+      await apiPost('/purify/restore', {});
+      setStatus('purifyStatus', '已恢复 WPS 默认联网与推广设置', 'ok');
+      refreshPurifyStatus();
+    } catch (e) {
+      setStatus('purifyStatus', '恢复失败: ' + e.message, 'err');
+    }
+  };
+
   refreshHealth();
   loadPresets();
   loadRefs();
   loadConfig();
+  refreshPurifyStatus();
   setInterval(refreshHealth, 8000);
 })();

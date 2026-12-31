@@ -4,6 +4,7 @@ mod ai;
 mod config;
 mod ocr;
 mod presets;
+mod purify;
 mod rag;
 mod tray;
 
@@ -284,6 +285,27 @@ fn handle_request(mut req: Request, state: Arc<AppState>) {
             stop_llama(&state.llama, cfg.local.llama_port);
             respond_json(req, &origin, 200, json!({ "ok": true, "llama": false }));
         }
+        (Method::Get, "/purify/status") => {
+            respond_json(req, &origin, 200, purify::get_purify_status());
+        }
+        (Method::Post, "/purify/apply") => {
+            let body = read_json_body(&mut req).unwrap_or_else(|_| json!({}));
+            let block_outbound = body["blockOutbound"].as_bool().unwrap_or(true);
+            match purify::apply_purify(block_outbound) {
+                Ok(v) => {
+                    log_line(&state.root_dir, &format!("purify applied blockOutbound={}", block_outbound));
+                    respond_json(req, &origin, 200, v);
+                }
+                Err(e) => respond_json(req, &origin, 500, json!({ "error": e })),
+            }
+        }
+        (Method::Post, "/purify/restore") => match purify::restore_purify() {
+            Ok(v) => {
+                log_line(&state.root_dir, "purify restored");
+                respond_json(req, &origin, 200, v);
+            }
+            Err(e) => respond_json(req, &origin, 500, json!({ "error": e })),
+        },
         (Method::Post, "/shutdown") => {
             let cfg = load_config(&state.root_dir);
             stop_llama(&state.llama, cfg.local.llama_port);
@@ -485,6 +507,9 @@ fn main() {
         loop {
             thread::sleep(Duration::from_secs(15));
             let cfg_now = load_config(&wd_state.root_dir);
+            if cfg_now.pure_mode {
+                let _ = purify::kill_wps_bloat_processes();
+            }
             let idle_secs = cfg_now.idle_unload_minutes.max(1) * 60;
             let last_used = wd_state.llama.lock().unwrap().last_used;
             if last_used == 0 {

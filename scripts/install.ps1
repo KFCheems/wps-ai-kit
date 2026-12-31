@@ -28,14 +28,16 @@ $TokenJs = "window.WPS_AI_TOKEN = `"$Token`";`n"
 $JsAddonsRoot = Join-Path $env:APPDATA "kingsoft\wps\jsaddons"
 New-Item -ItemType Directory -Force -Path $JsAddonsRoot | Out-Null
 
-# Clean legacy v1.0.0 folder if present
-$OldDest = Join-Path $JsAddonsRoot "WpsAiKit_1.0.0"
-if (Test-Path $OldDest) {
-    Remove-Item -Recurse -Force $OldDest
+# Clean legacy folders if present
+foreach ($old in @("WpsAiKit_1.0.0", "WpsAiKit_2.0.0")) {
+    $OldDest = Join-Path $JsAddonsRoot $old
+    if (Test-Path $OldDest) {
+        Remove-Item -Recurse -Force $OldDest
+    }
 }
 
 $AddinName = "WpsAiKit"
-$AddinVer = "2.0.0"
+$AddinVer = "2.1.0"
 $Dest = Join-Path $JsAddonsRoot "${AddinName}_${AddinVer}"
 if (Test-Path $Dest) {
     Remove-Item -Recurse -Force $Dest

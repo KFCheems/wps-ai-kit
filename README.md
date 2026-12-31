@@ -1,8 +1,13 @@
-# WPS AI Kit v2.0
+# WPS AI Kit v2.1
 
-纯 Rust 单文件（~1.75 MB）本地后端 + WPS 三端原生 JS 加载项（文字 `wps` / 表格 `et` / 演示 `wpp`），零黑框、零开机常驻、零 PowerShell 依赖。
+纯 Rust 单文件（~1.75 MB）本地后端 + WPS 三端原生 JS 加载项（文字 `wps` / 表格 `et` / 演示 `wpp`），零黑框、零开机常驻、零 PowerShell 依赖，内置**洁净 WPS 纯离线模式**。
 
-## v2.0 核心能力
+## v2.1 核心能力
+
+0. **洁净 WPS 纯离线模式（Pure Mode）**
+   - 一键关闭 WPS 官方遥测、稻壳商城、创客贴推广与登录引导弹窗（合法官方注册表开关，不碰任何授权破解）。
+   - 自动停止并持续守护清理 `wpscloudsvr.exe` / `wpscenter.exe` / `wpsnotify.exe` / `wpsupdate.exe` 与更新计划任务。
+   - 可选纯离线防火墙隔离：仅阻断 WPS 公网出站（完整放行 `127.0.0.1` 回环，本插件本地模型与云端 API 100% 畅通），支持一键恢复默认（`GET /purify/status`、`POST /purify/apply`、`POST /purify/restore`）。
 
 1. **WPS 三端原生深度集成**
    - **文字（Writer）**：原生修订模式（`TrackRevisions = true`）安全替换、合同/公文逐条定位插入原生批注（`Comments.Add`）、文档大纲全局上下文注入。

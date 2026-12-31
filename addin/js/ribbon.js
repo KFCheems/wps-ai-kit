@@ -269,6 +269,16 @@
       .catch(function (e) { alert('截图转表格失败: ' + e.message); });
   };
 
+  window.OnPurifyWps = function () {
+    apiPost('/purify/apply', { blockOutbound: true })
+      .then(function (j) {
+        var msg = '洁净 WPS 已应用（清理进程 ' + (j.killedBloatProcs || 0) + '，禁用更新任务 ' + (j.disabledTasks || 0) + '，离线防火墙规则 ' + (j.firewallRulesAdded || 0) + '）';
+        if (j.firewallNeedsAdmin) msg += '\n提示：离线防火墙规则需以管理员运行一次安装脚本或服务。';
+        alert(msg);
+      })
+      .catch(function (e) { alert('洁净模式失败: ' + e.message); });
+  };
+
   window.OnUnloadModel = function () {
     apiPost('/unload', {})
       .then(function () { alert('已释放本地模型显存'); })
