@@ -29,7 +29,7 @@ $JsAddonsRoot = Join-Path $env:APPDATA "kingsoft\wps\jsaddons"
 New-Item -ItemType Directory -Force -Path $JsAddonsRoot | Out-Null
 
 # Clean legacy folders if present
-foreach ($old in @("WpsAiKit_1.0.0", "WpsAiKit_2.0.0")) {
+foreach ($old in @("WpsAiKit_1.0.0", "WpsAiKit_2.0.0", "WpsAiKit_2.1.0")) {
     $OldDest = Join-Path $JsAddonsRoot $old
     if (Test-Path $OldDest) {
         Remove-Item -Recurse -Force $OldDest
@@ -37,7 +37,7 @@ foreach ($old in @("WpsAiKit_1.0.0", "WpsAiKit_2.0.0")) {
 }
 
 $AddinName = "WpsAiKit"
-$AddinVer = "2.1.0"
+$AddinVer = "2.2.0"
 $Dest = Join-Path $JsAddonsRoot "${AddinName}_${AddinVer}"
 if (Test-Path $Dest) {
     Remove-Item -Recurse -Force $Dest

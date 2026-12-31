@@ -3,7 +3,7 @@ $ErrorActionPreference = "Stop"
 Get-Process -Name "wps-ai-kit" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 
 $JsAddonsRoot = Join-Path $env:APPDATA "kingsoft\wps\jsaddons"
-foreach ($ver in @("WpsAiKit_2.1.0", "WpsAiKit_2.0.0", "WpsAiKit_1.0.0")) {
+foreach ($ver in @("WpsAiKit_2.2.0", "WpsAiKit_2.1.0", "WpsAiKit_2.0.0", "WpsAiKit_1.0.0")) {
     $Dest = Join-Path $JsAddonsRoot $ver
     if (Test-Path $Dest) {
         Remove-Item -Recurse -Force $Dest

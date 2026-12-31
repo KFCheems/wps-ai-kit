@@ -6,6 +6,12 @@
     return (typeof window !== 'undefined' && window.WPS_AI_TOKEN) ? window.WPS_AI_TOKEN : '';
   }
 
+  function setBar(msg) {
+    try {
+      if (window.Application) window.Application.StatusBar = 'WPS AI Kit: ' + msg;
+    } catch (e) {}
+  }
+
   function detectApp() {
     try {
       if (window.Application) {
@@ -15,6 +21,10 @@
       }
     } catch (e) {}
     return 'wps';
+  }
+
+  function cleanWpsText(raw) {
+    return String(raw || '').replace(/\u0007/g, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim();
   }
 
   function apiPost(path, payload) {
@@ -33,37 +43,58 @@
     });
   }
 
-  function getSelectionText() {
-    try {
-      var app = window.Application;
-      if (app && app.Selection && app.Selection.Text) {
-        return String(app.Selection.Text).replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim();
-      }
-    } catch (e) {}
-    return '';
-  }
-
-  function replaceSelection(text, trackChanges) {
+  function captureWriterTarget() {
     var app = window.Application;
-    if (!app || !app.Selection) return;
-    var doc = app.ActiveDocument;
-    var prevTrack = false;
-    if (trackChanges && doc) {
-      try {
-        prevTrack = !!doc.TrackRevisions;
-        doc.TrackRevisions = true;
-      } catch (e) {}
+    var doc = app && app.ActiveDocument;
+    if (!app || !doc || !app.Selection) return null;
+    var sel = app.Selection;
+    var raw = cleanWpsText(sel.Text);
+    var inTable = false;
+    try { inTable = !!sel.Information(12); } catch (e) {}
+    if (raw) {
+      return {
+        text: raw,
+        start: sel.Range.Start,
+        end: sel.Range.End,
+        inTable: inTable
+      };
     }
     try {
-      app.Selection.Text = text;
+      var pRng = sel.Paragraphs.Item(1).Range;
+      var pTxt = cleanWpsText(pRng.Text);
+      if (pTxt) {
+        var endPos = pRng.End > pRng.Start ? pRng.End - 1 : pRng.End;
+        return {
+          text: pTxt,
+          start: pRng.Start,
+          end: endPos,
+          inTable: inTable
+        };
+      }
+    } catch (e) {}
+    return null;
+  }
+
+  function replaceTarget(target, text, trackChanges) {
+    var app = window.Application;
+    var doc = app && app.ActiveDocument;
+    if (!doc || !target) return;
+    var prevTrack = false;
+    if (trackChanges) {
+      try { prevTrack = !!doc.TrackRevisions; doc.TrackRevisions = true; } catch (e) {}
+    }
+    try {
+      var out = target.inTable ? String(text || '').replace(/[\r\n]+$/, '') : String(text || '');
+      var rng = doc.Range(target.start, target.end);
+      rng.Text = out;
     } finally {
-      if (trackChanges && doc) {
+      if (trackChanges) {
         try { doc.TrackRevisions = prevTrack; } catch (e) {}
       }
     }
   }
 
-  function addNativeComments(items) {
+  function addNativeComments(items, target) {
     var app = window.Application;
     var doc = app && app.ActiveDocument;
     if (!doc || !Array.isArray(items) || !items.length) return 0;
@@ -73,7 +104,7 @@
       var quote = String(it.quote || '').trim();
       var note = '【' + (it.issue || '审阅意见') + '】\n建议：' + (it.suggestion || '');
       try {
-        var rng = doc.Content.Duplicate;
+        var rng = target ? doc.Range(target.start, target.end) : doc.Content.Duplicate;
         var found = false;
         if (quote) {
           rng.Find.ClearFormatting();
@@ -83,8 +114,9 @@
         if (found) {
           doc.Comments.Add(rng, note);
           added++;
-        } else if (app.Selection && app.Selection.Range) {
-          doc.Comments.Add(app.Selection.Range, (quote ? ('「' + quote + '」 ') : '') + note);
+        } else {
+          var fallback = target ? doc.Range(target.start, target.end) : app.Selection.Range;
+          doc.Comments.Add(fallback, (quote ? ('「' + quote + '」 ') : '') + note);
           added++;
         }
       } catch (e) {}
@@ -127,9 +159,7 @@
       for (var rr = 0; rr < nRows; rr++) {
         for (var cc = 0; cc < nCols; cc++) {
           var txt = (allRows[rr] && allRows[rr][cc] != null) ? String(allRows[rr][cc]) : '';
-          try {
-            tbl.Cell(rr + 1, cc + 1).Range.Text = txt;
-          } catch (e) {}
+          try { tbl.Cell(rr + 1, cc + 1).Range.Text = txt; } catch (e) {}
         }
       }
     }
@@ -163,44 +193,43 @@
     return e.substring(0, e.lastIndexOf('/'));
   }
 
+  function runQuickWriter(task, track, label) {
+    var target = captureWriterTarget();
+    if (!target) { openTaskPane(); return; }
+    setBar('正在' + label + '（' + target.text.length + ' 字）...');
+    apiPost('/ai', { task: task, text: target.text, lang: 'auto' })
+      .then(function (j) {
+        replaceTarget(target, j.text, track);
+        setBar(label + '完成（可 Ctrl+Z 撤销）');
+      })
+      .catch(function (e) { setBar(label + '失败: ' + e.message); });
+  }
+
   window.OnAddinLoad = function () {};
   window.GetImage = function () { return 'images/icon.svg'; };
   window.OnOpenTaskPane = function () { openTaskPane(); };
 
-  window.OnTrackPolish = function () {
-    var txt = getSelectionText();
-    if (!txt) { openTaskPane(); return; }
-    apiPost('/ai', { task: 'polish', text: txt })
-      .then(function (j) { replaceSelection(j.text, true); })
-      .catch(function (e) { alert('润色失败: ' + e.message); });
-  };
+  window.OnTrackPolish = function () { runQuickWriter('polish', true, '修订润色'); };
+  window.OnTrackShorten = function () { runQuickWriter('shorten', true, '精简压缩'); };
+  window.OnQuickTranslate = function () { runQuickWriter('translate', true, '翻译'); };
 
   window.OnReviewComments = function () {
-    var txt = getSelectionText();
-    if (!txt) { openTaskPane(); return; }
-    apiPost('/ai', { task: 'review', text: txt })
+    var target = captureWriterTarget();
+    if (!target) { openTaskPane(); return; }
+    setBar('正在审阅（' + target.text.length + ' 字）...');
+    apiPost('/ai', { task: 'review', text: target.text })
       .then(function (j) {
         if (Array.isArray(j.structured) && j.structured.length) {
-          var n = addNativeComments(j.structured);
-          alert('已插入 ' + n + ' 条原生批注');
+          var n = addNativeComments(j.structured, target);
+          setBar('已插入 ' + n + ' 条原生批注');
         } else {
-          alert(j.text || '未发现明显问题');
+          setBar('未发现明显问题');
         }
       })
-      .catch(function (e) { alert('审阅失败: ' + e.message); });
+      .catch(function (e) { setBar('审阅失败: ' + e.message); });
   };
 
-  window.OnQuickTranslate = function () {
-    var txt = getSelectionText();
-    if (!txt) { openTaskPane(); return; }
-    apiPost('/ai', { task: 'translate', text: txt, lang: 'auto' })
-      .then(function (j) { replaceSelection(j.text, false); })
-      .catch(function (e) { alert('翻译失败: ' + e.message); });
-  };
-
-  window.OnQuickEtTable = function () {
-    openTaskPane();
-  };
+  window.OnQuickEtTable = function () { openTaskPane(); };
 
   window.OnQuickWppNotes = function () {
     var app = window.Application;
@@ -215,7 +244,7 @@
           try {
             var sh = sl.Shapes.Item(j);
             if (sh.HasTextFrame && sh.TextFrame.HasText) {
-              var t = String(sh.TextFrame.TextRange.Text || '').trim();
+              var t = cleanWpsText(sh.TextFrame.TextRange.Text);
               if (t) parts.push(t);
             }
           } catch (e) {}
@@ -223,6 +252,7 @@
         payload.push({ index: i, text: parts.join(' | ') });
       }
       if (!payload.length) return;
+      setBar('正在生成 ' + payload.length + ' 页演讲稿...');
       apiPost('/ai', { task: 'wpp_notes', text: JSON.stringify(payload) })
         .then(function (res) {
           var arr = Array.isArray(res.structured) ? res.structured : [];
@@ -237,51 +267,51 @@
               } catch (e) {}
             }
           }
-          alert('已写入 ' + count + ' 页 PPT 演讲者备注');
+          setBar('已写入 ' + count + ' 页 PPT 演讲者备注');
         })
-        .catch(function (e) { alert('生成演讲稿失败: ' + e.message); });
+        .catch(function (e) { setBar('生成演讲稿失败: ' + e.message); });
     } catch (e) {
-      alert('读取 PPT 失败: ' + e.message);
+      setBar('读取 PPT 失败: ' + e.message);
     }
   };
 
   window.OnClipboardOcr = function () {
+    setBar('WinRT OCR 识别中...');
     apiPost('/ocrclip', {})
       .then(function (j) {
         if (!j.text) return;
         var app = window.Application;
-        if (app && app.Selection) {
-          app.Selection.TypeText(j.text);
-        }
+        if (app && app.Selection) app.Selection.TypeText(j.text);
+        setBar('OCR 完成（' + (j.elapsedMs || 0) + 'ms）');
       })
-      .catch(function (e) { alert('剪贴板 OCR 失败: ' + e.message); });
+      .catch(function (e) { setBar('剪贴板 OCR 失败: ' + e.message); });
   };
 
   window.OnVisionTable = function () {
+    setBar('多模态表格解析中...');
     apiPost('/vision', { mode: 'table' })
       .then(function (j) {
         if (j.structured && (j.structured.headers || j.structured.rows)) {
           insertNativeTable(j.structured.headers, j.structured.rows);
+          setBar('已插入原生表格');
         } else {
-          alert(j.text || '未识别到表格结构');
+          setBar('未识别到表格结构');
         }
       })
-      .catch(function (e) { alert('截图转表格失败: ' + e.message); });
+      .catch(function (e) { setBar('截图转表格失败: ' + e.message); });
   };
 
   window.OnPurifyWps = function () {
     apiPost('/purify/apply', { blockOutbound: true })
       .then(function (j) {
-        var msg = '洁净 WPS 已应用（清理进程 ' + (j.killedBloatProcs || 0) + '，禁用更新任务 ' + (j.disabledTasks || 0) + '，离线防火墙规则 ' + (j.firewallRulesAdded || 0) + '）';
-        if (j.firewallNeedsAdmin) msg += '\n提示：离线防火墙规则需以管理员运行一次安装脚本或服务。';
-        alert(msg);
+        setBar('洁净 WPS 已生效（清理进程 ' + (j.killedBloatProcs || 0) + '）');
       })
-      .catch(function (e) { alert('洁净模式失败: ' + e.message); });
+      .catch(function (e) { setBar('洁净模式失败: ' + e.message); });
   };
 
   window.OnUnloadModel = function () {
     apiPost('/unload', {})
-      .then(function () { alert('已释放本地模型显存'); })
-      .catch(function (e) { alert('释放失败: ' + e.message); });
+      .then(function () { setBar('已释放本地模型显存'); })
+      .catch(function (e) { setBar('释放失败: ' + e.message); });
   };
 })();

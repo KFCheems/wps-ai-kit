@@ -3,11 +3,12 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>WPS AI Kit v2.0</title>
+<title>WPS AI Kit v2.2</title>
 <style>
   :root {
     --bg: #f6f8fb; --card: #ffffff; --line: #e2e8f0; --text: #0f172a; --muted: #64748b;
     --accent: #2563eb; --accent-hover: #1d4ed8; --danger: #dc2626; --ok: #16a34a;
+    --del-bg: #fee2e2; --del-fg: #b91c1c; --add-bg: #dcfce7; --add-fg: #15803d;
   }
   * { box-sizing: border-box; }
   body { margin: 0; font: 13px/1.45 -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif; background: var(--bg); color: var(--text); }
@@ -30,15 +31,30 @@
   button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
   button.primary:hover { background: var(--accent-hover); }
   button.danger { color: var(--danger); border-color: #fecaca; background: #fef2f2; }
+  button.sm { padding: 3px 7px; font-size: 11px; }
   button:disabled { opacity: .5; cursor: not-allowed; }
   textarea, input, select { width: 100%; border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; font: inherit; background: #fff; color: var(--text); }
-  textarea { resize: vertical; min-height: 76px; }
-  .out { min-height: 120px; font-family: inherit; background: #fafcff; }
+  textarea { resize: vertical; min-height: 70px; }
+  .out { min-height: 130px; font-family: inherit; background: #fafcff; }
+  .sel-card { background: #f8fbff; border: 1px solid #bfdbfe; border-radius: 8px; padding: 8px; margin-bottom: 8px; }
+  .sel-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 4px; }
+  .sel-pill { font-size: 11px; font-weight: 600; color: var(--accent); background: #dbeafe; padding: 1px 7px; border-radius: 99px; }
+  .sel-pill.empty { color: var(--muted); background: #e2e8f0; }
+  .sel-preview { font-size: 12px; color: #334155; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; word-break: break-all; }
+  .diff-box { border: 1px solid var(--line); border-radius: 6px; padding: 8px; min-height: 130px; max-height: 260px; overflow-y: auto; background: #fff; white-space: pre-wrap; word-break: break-word; font-size: 13px; line-height: 1.55; }
+  .diff-del { background: var(--del-bg); color: var(--del-fg); text-decoration: line-through; padding: 0 2px; border-radius: 3px; }
+  .diff-add { background: var(--add-bg); color: var(--add-fg); padding: 0 2px; border-radius: 3px; }
+  .review-list { display: flex; flex-direction: column; gap: 6px; max-height: 240px; overflow-y: auto; }
+  .review-item { border: 1px solid #fde68a; background: #fffbeb; border-radius: 6px; padding: 6px 8px; cursor: pointer; }
+  .review-item:hover { background: #fef3c7; }
+  .review-quote { font-size: 11px; color: #92400e; font-weight: 600; }
+  .review-issue { font-size: 12px; color: #0f172a; margin-top: 2px; }
+  .review-sugg { font-size: 11px; color: #166534; margin-top: 2px; }
   .chip { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; padding: 2px 7px; border-radius: 99px; background: #f1f5f9; color: #334155; }
   .status { font-size: 11px; color: var(--muted); min-height: 16px; margin-top: 4px; }
   .status.err { color: var(--danger); }
   .status.ok { color: var(--ok); }
-  .chk { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: #334155; cursor: pointer; }
+  .chk { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; color: #334155; cursor: pointer; }
   .chk input { width: auto; margin: 0; }
   .preset-item { display: flex; align-items: center; justify-content: space-between; padding: 7px 8px; border: 1px solid var(--line); border-radius: 7px; margin-bottom: 6px; background: #fff; }
   .preset-title { font-weight: 600; font-size: 12px; }
@@ -58,7 +74,7 @@
     </div>
     <div class="row" style="margin:0">
       <span id="modelBadge" class="chip">--</span>
-      <button id="btnUnloadTop" title="释放本地模型显存">释放显存</button>
+      <button id="btnUnloadTop" class="sm" title="释放本地模型显存">释放显存</button>
     </div>
   </div>
 
@@ -69,54 +85,75 @@
     <div class="tab" data-tab="settings">设置</div>
   </div>
 
-  <!-- TAB 1: AI -->
+  <!-- TAB 1: SELECTION-FIRST AI -->
   <div id="tab-ai" class="panel active">
+    <div class="sel-card">
+      <div class="sel-head">
+        <span id="selPill" class="sel-pill empty">等待光标或选区...</span>
+        <div class="row" style="margin:0;gap:4px">
+          <button id="btnUseFull" class="sm">全文</button>
+          <button id="btnToggleManual" class="sm">手动输入</button>
+        </div>
+      </div>
+      <div id="selPreview" class="sel-preview"></div>
+      <textarea id="manualInput" style="display:none;margin-top:6px" placeholder="手动输入文本（留空则自动实时追踪正文选区）..."></textarea>
+    </div>
+
     <div class="card">
       <div class="row">
-        <button id="btnReadSel">读取选区</button>
-        <button id="btnReadAll">读取全文/表格/PPT</button>
-        <label class="chk"><input type="checkbox" id="chkOutline">附带大纲</label>
-        <label class="chk"><input type="checkbox" id="chkMultiTurn">多轮对话</label>
-        <button id="btnClearChat" style="margin-left:auto">新对话</button>
-      </div>
-      <textarea id="aiInput" placeholder="选中文档内容点“读取选区”，或直接输入指令..."></textarea>
-      <div class="row" style="margin-top:6px">
-        <input id="customPrompt" placeholder="可选：自定义指令（留空则按任务执行）" style="flex:1">
+        <input id="customPrompt" placeholder="对选中内容下指令，Enter 直接执行..." style="flex:1">
+        <button id="btnRunCmd" class="primary">执行</button>
         <button id="btnStop" class="danger" style="display:none">停止</button>
       </div>
-      <div class="row" style="margin-top:6px">
-        <button class="primary" data-task="polish">润色</button>
-        <button class="primary" data-task="translate">翻译</button>
-        <button data-task="outline">大纲</button>
-        <button data-task="summary">纪要</button>
-        <button data-task="review">审阅批注</button>
-        <button data-task="et_table">表格公式</button>
-        <button data-task="wpp_notes">PPT 演讲稿</button>
-        <button data-task="custom">自定义</button>
+      <div id="quickActions" class="row" style="margin-top:6px">
+        <button class="primary" data-task="polish" data-app="wps">润色</button>
+        <button class="primary" data-task="shorten" data-app="wps">精简</button>
+        <button data-task="expand" data-app="wps">扩写</button>
+        <button class="primary" data-task="translate" data-app="all">翻译</button>
+        <button data-task="review" data-app="wps">审阅批注</button>
+        <button data-task="outline" data-app="wps">大纲</button>
+        <button data-task="summary" data-app="all">纪要</button>
+        <button class="primary" data-task="et_table" data-app="et">表格公式</button>
+        <button class="primary" data-task="wpp_notes" data-app="wpp">PPT 演讲稿</button>
       </div>
+      <div class="row" style="margin-top:4px">
+        <label class="chk"><input type="checkbox" id="chkAutoApply">处理完自动修订写回</label>
+        <label class="chk"><input type="checkbox" id="chkOutline">附带大纲</label>
+        <label class="chk"><input type="checkbox" id="chkMultiTurn">多轮</label>
+        <button id="btnClearChat" class="sm" style="margin-left:auto">清空</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="row" style="justify-content:space-between">
+        <div class="row" style="margin:0">
+          <button id="btnViewDiff" class="sm primary">对比</button>
+          <button id="btnViewEdit" class="sm">纯文本</button>
+        </div>
+        <span id="deltaBadge" class="chip" style="display:none"></span>
+      </div>
+      <div id="diffView" class="diff-box" style="margin-top:6px"></div>
+      <div id="reviewView" class="review-list" style="display:none;margin-top:6px"></div>
+      <textarea id="aiOutput" class="out" style="display:none;margin-top:6px" placeholder="流式输出结果..."></textarea>
+      <div id="applyBar" class="row" style="margin-top:6px">
+        <button class="primary" id="btnApplyTrack" data-app="wps">接受（修订替换）</button>
+        <button id="btnApplyReplace" data-app="wps">直接覆盖</button>
+        <button id="btnApplyInsert" data-app="wps">下方插入</button>
+        <button class="primary" id="btnApplyEt" data-app="et">写回相邻列</button>
+        <button class="primary" id="btnApplyWpp" data-app="wpp">写入演讲备注</button>
+        <button id="btnUndo" data-app="wps">撤销</button>
+        <button id="btnCopyOut">复制</button>
+      </div>
+      <div id="aiStatus" class="status"></div>
     </div>
 
     <div class="card">
       <div class="row">
         <input id="refPath" placeholder="参考文档路径 (.docx/.pptx/.xlsx/.md/.txt)" style="flex:1">
-        <button id="btnAddRef">挂载</button>
-        <button id="btnClearRef">清空</button>
+        <button id="btnAddRef" class="sm">挂载</button>
+        <button id="btnClearRef" class="sm">清空</button>
       </div>
       <div id="refList" class="row" style="margin:0"></div>
-    </div>
-
-    <div class="card">
-      <textarea id="aiOutput" class="out" placeholder="流式输出结果..."></textarea>
-      <div class="row" style="margin-top:6px">
-        <button class="primary" id="btnApplyTrack">修订替换</button>
-        <button id="btnApplyComments">写入批注</button>
-        <button id="btnApplyReplace">覆盖选区</button>
-        <button id="btnApplyInsert">末尾插入</button>
-        <button id="btnApplyEt">写回表格</button>
-        <button id="btnApplyWpp">写入备注</button>
-        <button id="btnCopyOut">复制</button>
-      </div>
-      <div id="aiStatus" class="status"></div>
     </div>
   </div>
 
@@ -138,7 +175,7 @@
     <div class="card">
       <textarea id="ocrOutput" class="out" placeholder="识别结果..."></textarea>
       <div class="row" style="margin-top:6px">
-        <button class="primary" id="btnOcrInsert">插入文档</button>
+        <button class="primary" id="btnOcrInsert">插入光标处</button>
         <button class="primary" id="btnOcrTableInsert">插入原生表格</button>
         <button id="btnOcrProofread">AI 校对</button>
         <button id="btnOcrCopy">复制</button>

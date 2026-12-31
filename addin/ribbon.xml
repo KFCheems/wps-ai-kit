@@ -5,8 +5,9 @@
         <group id="grpPanel" label="工作台">
           <button id="btnOpenPane" label="AI 侧边栏" size="large" onAction="OnOpenTaskPane" getImage="GetImage"/>
         </group>
-        <group id="grpWriter" label="文档 AI">
+        <group id="grpWriter" label="选中直改">
           <button id="btnTrackPolish" label="修订润色" size="large" onAction="OnTrackPolish" getImage="GetImage"/>
+          <button id="btnTrackShorten" label="精简压缩" size="large" onAction="OnTrackShorten" getImage="GetImage"/>
           <button id="btnReview" label="审阅批注" size="large" onAction="OnReviewComments" getImage="GetImage"/>
           <button id="btnTranslate" label="一键翻译" size="large" onAction="OnQuickTranslate" getImage="GetImage"/>
         </group>
@@ -25,4 +26,15 @@
       </tab>
     </tabs>
   </ribbon>
+  <contextMenus>
+    <contextMenu idMso="ContextMenuText">
+      <menu id="ctxWpsAiKit" label="WPS AI Kit" insertBeforeMso="Cut">
+        <button id="ctxPolish" label="修订润色" onAction="OnTrackPolish"/>
+        <button id="ctxShorten" label="精简压缩" onAction="OnTrackShorten"/>
+        <button id="ctxTranslate" label="一键翻译" onAction="OnQuickTranslate"/>
+        <button id="ctxReview" label="审阅批注" onAction="OnReviewComments"/>
+        <button id="ctxOpenPane" label="打开 AI 侧边栏" onAction="OnOpenTaskPane"/>
+      </menu>
+    </contextMenu>
+  </contextMenus>
 </customUI>

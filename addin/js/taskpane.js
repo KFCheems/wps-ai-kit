@@ -4,14 +4,24 @@
     app: 'wps',
     chat: [],
     refs: [],
+    liveTarget: null,     // { app, kind, text, start, end, inTable, label }
+    lockedTarget: null,   // snapshot captured at execution start
+    sourceText: '',
     lastStructured: null,
     lastOcrStructured: null,
     abortCtrl: null,
-    cfg: null
+    cfg: null,
+    viewMode: 'diff',
+    manualMode: false,
+    useFullNext: false
   };
 
   function $(id) { return document.getElementById(id); }
   function getToken() { return window.WPS_AI_TOKEN || ''; }
+
+  function cleanWpsText(raw) {
+    return String(raw || '').replace(/\u0007/g, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim();
+  }
 
   function detectApp() {
     try {
@@ -25,6 +35,15 @@
     return 'wps';
   }
 
+  function updateAppVisibility() {
+    var kind = state.app;
+    $('appBadge').textContent = kind.toUpperCase();
+    document.querySelectorAll('[data-app]').forEach(function (el) {
+      var a = el.getAttribute('data-app');
+      el.style.display = (a === 'all' || a === kind) ? '' : 'none';
+    });
+  }
+
   function setStatus(id, msg, kind) {
     var el = $(id);
     if (!el) return;
@@ -33,9 +52,7 @@
   }
 
   async function apiGet(path) {
-    var r = await fetch(BASE + path, {
-      headers: { 'X-WPS-Token': getToken() }
-    });
+    var r = await fetch(BASE + path, { headers: { 'X-WPS-Token': getToken() } });
     var j = await r.json();
     if (!r.ok || j.error) throw new Error(j.error || ('HTTP ' + r.status));
     return j;
@@ -44,10 +61,7 @@
   async function apiPost(path, payload) {
     var r = await fetch(BASE + path, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-WPS-Token': getToken()
-      },
+      headers: { 'Content-Type': 'application/json', 'X-WPS-Token': getToken() },
       body: JSON.stringify(payload || {})
     });
     var j = await r.json();
@@ -55,43 +69,72 @@
     return j;
   }
 
-  // ---- WPS / ET / WPP Native Bridges ----
-  function readSelection() {
+  // ---- Real-Time Live Selection Sensor (350ms) ----
+  function captureLiveTarget(forceFull) {
     var app = window.Application;
     state.app = detectApp();
-    $('appBadge').textContent = state.app.toUpperCase();
-    try {
-      if (state.app === 'wps' && app && app.Selection) {
-        return String(app.Selection.Text || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim();
-      }
-      if (state.app === 'et' && app && app.Selection) {
-        var vals = app.Selection.Value2;
-        if (Array.isArray(vals)) return JSON.stringify(vals);
-        return vals != null ? String(vals) : '';
-      }
-      if (state.app === 'wpp' && app && app.ActiveWindow && app.ActiveWindow.Selection) {
-        var sr = app.ActiveWindow.Selection.TextRange;
-        if (sr && sr.Text) return String(sr.Text).trim();
-      }
-    } catch (e) {}
-    return '';
-  }
+    updateAppVisibility();
+    if (!app) return null;
 
-  function readAllContext() {
-    var app = window.Application;
-    state.app = detectApp();
-    $('appBadge').textContent = state.app.toUpperCase();
     try {
-      if (state.app === 'wps' && app && app.ActiveDocument) {
-        return String(app.ActiveDocument.Content.Text || '').replace(/\r/g, '\n').trim().slice(0, 12000);
+      if (state.app === 'wps' && app.ActiveDocument) {
+        var doc = app.ActiveDocument;
+        if (forceFull) {
+          var fullTxt = cleanWpsText(doc.Content.Text).slice(0, 12000);
+          return fullTxt ? { app: 'wps', kind: 'full', text: fullTxt, start: 0, end: doc.Content.End, inTable: false, label: '全文 · ' + fullTxt.length + ' 字' } : null;
+        }
+        var sel = app.Selection;
+        if (sel) {
+          var inTable = false;
+          try { inTable = !!sel.Information(12); } catch (e) {}
+          var selTxt = cleanWpsText(sel.Text);
+          if (selTxt) {
+            return {
+              app: 'wps',
+              kind: 'selection',
+              text: selTxt,
+              start: sel.Range.Start,
+              end: sel.Range.End,
+              inTable: inTable,
+              label: (inTable ? '表格选区 · ' : '已选中 · ') + selTxt.length + ' 字'
+            };
+          }
+          // Smart fallback: paragraph at cursor
+          try {
+            var pRng = sel.Paragraphs.Item(1).Range;
+            var pTxt = cleanWpsText(pRng.Text);
+            if (pTxt) {
+              var endPos = pRng.End > pRng.Start ? pRng.End - 1 : pRng.End;
+              return {
+                app: 'wps',
+                kind: 'paragraph',
+                text: pTxt,
+                start: pRng.Start,
+                end: endPos,
+                inTable: inTable,
+                label: '当前段落 · ' + pTxt.length + ' 字'
+              };
+            }
+          } catch (e) {}
+        }
       }
-      if (state.app === 'et' && app && app.ActiveSheet) {
-        var rng = app.Selection || app.ActiveSheet.UsedRange;
-        var vals = rng.Value2;
-        if (Array.isArray(vals)) return JSON.stringify(vals.slice(0, 80));
-        return vals != null ? String(vals) : '';
+
+      if (state.app === 'et' && app.ActiveSheet) {
+        var rng = forceFull ? app.ActiveSheet.UsedRange : (app.Selection || app.ActiveSheet.UsedRange);
+        var vals = rng ? rng.Value2 : null;
+        var addr = '';
+        try { addr = rng.Address(false, false); } catch (e) {}
+        var serialized = Array.isArray(vals) ? JSON.stringify(vals.slice(0, 80)) : (vals != null ? String(vals) : '');
+        if (serialized) {
+          return { app: 'et', kind: 'et_range', text: serialized, label: '表格区域 · ' + (addr || '已选') };
+        }
       }
-      if (state.app === 'wpp' && app && app.ActivePresentation) {
+
+      if (state.app === 'wpp' && app.ActivePresentation) {
+        if (!forceFull && app.ActiveWindow && app.ActiveWindow.Selection && app.ActiveWindow.Selection.TextRange) {
+          var tr = cleanWpsText(app.ActiveWindow.Selection.TextRange.Text);
+          if (tr) return { app: 'wpp', kind: 'wpp_sel', text: tr, label: '幻灯片选区 · ' + tr.length + ' 字' };
+        }
         var slides = app.ActivePresentation.Slides;
         var arr = [];
         for (var i = 1; i <= slides.Count; i++) {
@@ -101,17 +144,34 @@
             try {
               var sh = sl.Shapes.Item(j);
               if (sh.HasTextFrame && sh.TextFrame.HasText) {
-                var t = String(sh.TextFrame.TextRange.Text || '').trim();
+                var t = cleanWpsText(sh.TextFrame.TextRange.Text);
                 if (t) parts.push(t);
               }
             } catch (e) {}
           }
           arr.push({ index: i, text: parts.join(' | ') });
         }
-        return JSON.stringify(arr);
+        if (arr.length) {
+          return { app: 'wpp', kind: 'wpp_all', text: JSON.stringify(arr), label: '全套 PPT · ' + arr.length + ' 页' };
+        }
       }
     } catch (e) {}
-    return '';
+    return null;
+  }
+
+  function pollSelection() {
+    if (state.manualMode) return;
+    var t = captureLiveTarget(state.useFullNext);
+    if (t) {
+      state.liveTarget = t;
+      $('selPill').textContent = t.label;
+      $('selPill').className = 'sel-pill';
+      $('selPreview').textContent = t.text.slice(0, 180);
+    } else if (!state.liveTarget) {
+      $('selPill').textContent = '在正文选中文字即可直接处理';
+      $('selPill').className = 'sel-pill empty';
+      $('selPreview').textContent = '';
+    }
   }
 
   function getDocOutline() {
@@ -122,7 +182,7 @@
         var lines = [];
         var maxP = Math.min(paras.Count, 120);
         for (var i = 1; i <= maxP; i++) {
-          var t = String(paras.Item(i).Range.Text || '').replace(/[\r\n]+/g, ' ').trim();
+          var t = cleanWpsText(paras.Item(i).Range.Text);
           if (t && t.length <= 60) lines.push(t);
           if (lines.join('\n').length > 1400) break;
         }
@@ -132,24 +192,134 @@
     return '';
   }
 
+  // ---- Lightweight Token Diff Renderer ----
+  function escapeHtml(s) {
+    return String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  }
+
+  function tokenize(s) {
+    return String(s || '').match(/[\u4e00-\u9fa5]|[A-Za-z0-9_]+|\s+|[^\s\u4e00-\u9fa5A-Za-z0-9_]/g) || [];
+  }
+
+  function renderDiff(oldStr, newStr) {
+    var box = $('diffView');
+    if (!oldStr || !newStr) {
+      box.textContent = newStr || '';
+      return;
+    }
+    var a = tokenize(oldStr);
+    var b = tokenize(newStr);
+    if (a.length * b.length > 160000) {
+      box.textContent = newStr;
+      return;
+    }
+    var n = a.length, m = b.length;
+    var dp = new Array(n + 1);
+    for (var i = 0; i <= n; i++) dp[i] = new Uint16Array(m + 1);
+    for (var i2 = n - 1; i2 >= 0; i2--) {
+      for (var j2 = m - 1; j2 >= 0; j2--) {
+        if (a[i2] === b[j2]) dp[i2][j2] = dp[i2 + 1][j2 + 1] + 1;
+        else dp[i2][j2] = dp[i2 + 1][j2] >= dp[i2][j2 + 1] ? dp[i2 + 1][j2] : dp[i2][j2 + 1];
+      }
+    }
+    var html = [];
+    var x = 0, y = 0;
+    while (x < n && y < m) {
+      if (a[x] === b[y]) {
+        html.push(escapeHtml(a[x]));
+        x++; y++;
+      } else if (dp[x + 1][y] >= dp[x][y + 1]) {
+        var del = '';
+        while (x < n && (y >= m || (a[x] !== b[y] && dp[x + 1][y] >= dp[x][y + 1]))) { del += a[x++]; }
+        html.push('<span class="diff-del">' + escapeHtml(del) + '</span>');
+      } else {
+        var add = '';
+        while (y < m && (x >= n || (a[x] !== b[y] && dp[x][y + 1] > dp[x + 1][y]))) { add += b[y++]; }
+        html.push('<span class="diff-add">' + escapeHtml(add) + '</span>');
+      }
+    }
+    if (x < n) html.push('<span class="diff-del">' + escapeHtml(a.slice(x).join('')) + '</span>');
+    if (y < m) html.push('<span class="diff-add">' + escapeHtml(b.slice(y).join('')) + '</span>');
+    box.innerHTML = html.join('');
+  }
+
+  function syncOutputView() {
+    var isReview = Array.isArray(state.lastStructured) && state.lastStructured.length > 0 && state.lastStructured[0] && state.lastStructured[0].issue;
+    if (isReview) {
+      $('reviewView').style.display = 'flex';
+      $('diffView').style.display = 'none';
+      $('aiOutput').style.display = 'none';
+      return;
+    }
+    $('reviewView').style.display = 'none';
+    if (state.viewMode === 'diff') {
+      $('diffView').style.display = 'block';
+      $('aiOutput').style.display = 'none';
+      $('btnViewDiff').classList.add('primary');
+      $('btnViewEdit').classList.remove('primary');
+      renderDiff(state.sourceText, $('aiOutput').value);
+    } else {
+      $('diffView').style.display = 'none';
+      $('aiOutput').style.display = 'block';
+      $('btnViewEdit').classList.add('primary');
+      $('btnViewDiff').classList.remove('primary');
+    }
+  }
+
+  function renderReviewCards(items) {
+    var box = $('reviewView');
+    box.innerHTML = '';
+    for (var i = 0; i < items.length; i++) {
+      (function (it) {
+        var div = document.createElement('div');
+        div.className = 'review-item';
+        div.innerHTML =
+          '<div class="review-quote">「' + escapeHtml(it.quote || '定位片段') + '」</div>' +
+          '<div class="review-issue">' + escapeHtml(it.issue || '') + '</div>' +
+          '<div class="review-sugg">建议：' + escapeHtml(it.suggestion || '') + '</div>';
+        div.onclick = function () {
+          try {
+            var doc = window.Application && window.Application.ActiveDocument;
+            if (!doc || !it.quote) return;
+            var rng = doc.Content.Duplicate;
+            rng.Find.ClearFormatting();
+            rng.Find.Text = String(it.quote);
+            if (rng.Find.Execute()) rng.Select();
+          } catch (e) {}
+        };
+        box.appendChild(div);
+      })(items[i]);
+    }
+  }
+
+  // ---- Writeback Bridges (Range-Safe!) ----
   function applyWriterText(text, mode) {
     var app = window.Application;
     var doc = app && app.ActiveDocument;
-    if (!app || !doc) {
-      setStatus('aiStatus', '未检测到 WPS 文字文档', 'err');
-      return;
-    }
+    if (!doc) { setStatus('aiStatus', '未检测到 WPS 文字文档', 'err'); return; }
+    var tgt = state.lockedTarget || state.liveTarget;
     var prevTrack = false;
     if (mode === 'track') {
       try { prevTrack = !!doc.TrackRevisions; doc.TrackRevisions = true; } catch (e) {}
     }
     try {
+      var out = (tgt && tgt.inTable) ? String(text || '').replace(/[\r\n]+$/, '') : String(text || '');
       if (mode === 'insert') {
-        doc.Content.InsertAfter('\n' + text);
+        if (tgt && tgt.end != null) {
+          var insRng = doc.Range(tgt.end, tgt.end);
+          insRng.InsertAfter('\n' + out);
+        } else {
+          doc.Content.InsertAfter('\n' + out);
+        }
+      } else if (tgt && tgt.start != null && tgt.end != null && tgt.kind !== 'full') {
+        var rng = doc.Range(tgt.start, tgt.end);
+        rng.Text = out;
+        // Update locked range end so subsequent replace works cleanly
+        state.lockedTarget = { app: 'wps', kind: tgt.kind, text: out, start: tgt.start, end: tgt.start + out.length, inTable: tgt.inTable, label: tgt.label };
       } else if (app.Selection) {
-        app.Selection.Text = text;
+        app.Selection.Text = out;
       }
-      setStatus('aiStatus', mode === 'track' ? '已按修订模式写回' : '已写入文档', 'ok');
+      setStatus('aiStatus', mode === 'track' ? '已按修订模式原位写回（可点“撤销”）' : '已写入文档', 'ok');
     } catch (e) {
       setStatus('aiStatus', '写入失败: ' + e.message, 'err');
     } finally {
@@ -162,18 +332,15 @@
   function applyWriterComments(items) {
     var app = window.Application;
     var doc = app && app.ActiveDocument;
-    if (!doc) { setStatus('aiStatus', '未检测到 WPS 文字文档', 'err'); return; }
-    if (!Array.isArray(items) || !items.length) {
-      setStatus('aiStatus', '当前结果不含可插入的批注 JSON', 'err');
-      return;
-    }
+    if (!doc || !Array.isArray(items) || !items.length) return 0;
+    var tgt = state.lockedTarget || state.liveTarget;
     var added = 0;
     for (var i = 0; i < items.length; i++) {
       var it = items[i] || {};
       var quote = String(it.quote || '').trim();
       var note = '【' + (it.issue || '审阅意见') + '】\n建议：' + (it.suggestion || '');
       try {
-        var rng = doc.Content.Duplicate;
+        var rng = (tgt && tgt.start != null && tgt.end != null) ? doc.Range(tgt.start, tgt.end) : doc.Content.Duplicate;
         var found = false;
         if (quote) {
           rng.Find.ClearFormatting();
@@ -183,13 +350,14 @@
         if (found) {
           doc.Comments.Add(rng, note);
           added++;
-        } else if (app.Selection && app.Selection.Range) {
-          doc.Comments.Add(app.Selection.Range, (quote ? ('「' + quote + '」 ') : '') + note);
+        } else {
+          var fb = (tgt && tgt.start != null && tgt.end != null) ? doc.Range(tgt.start, tgt.end) : app.Selection.Range;
+          doc.Comments.Add(fb, (quote ? ('「' + quote + '」 ') : '') + note);
           added++;
         }
       } catch (e) {}
     }
-    setStatus('aiStatus', '已写入 ' + added + ' 条原生批注', 'ok');
+    return added;
   }
 
   function applyEtTable(structured) {
@@ -286,17 +454,38 @@
     }
   }
 
-  // ---- SSE Streaming & Structured AI ----
+  // ---- Selection-First Execution ----
   async function runAiTask(task, overridePrompt) {
-    var input = $('aiInput').value.trim();
-    if (!input) {
-      input = (task === 'wpp_notes' || task === 'et_table') ? readAllContext() : readSelection();
-      if (input) $('aiInput').value = input;
+    var input = '';
+    if (state.manualMode && $('manualInput').value.trim()) {
+      input = $('manualInput').value.trim();
+      state.lockedTarget = null;
+    } else {
+      var fresh = captureLiveTarget(state.useFullNext || task === 'wpp_notes');
+      state.useFullNext = false;
+      $('btnUseFull').classList.remove('primary');
+      var tgt = fresh || state.liveTarget;
+      if (tgt && tgt.text) {
+        state.liveTarget = tgt;
+        state.lockedTarget = tgt;
+        input = tgt.text;
+        $('selPill').textContent = tgt.label;
+        $('selPill').className = 'sel-pill';
+        $('selPreview').textContent = tgt.text.slice(0, 180);
+      }
     }
+
     if (!input) {
-      setStatus('aiStatus', '请先输入或选中内容', 'err');
+      setStatus('aiStatus', '请先在正文选中文字（或将光标放入段落中）', 'err');
       return;
     }
+
+    state.sourceText = input;
+    state.lastStructured = null;
+    $('aiOutput').value = '';
+    $('diffView').textContent = '';
+    $('reviewView').innerHTML = '';
+    $('deltaBadge').style.display = 'none';
 
     var payload = {
       task: task,
@@ -308,23 +497,28 @@
     };
 
     var isStructured = (task === 'review' || task === 'et_table' || task === 'wpp_notes');
-    state.lastStructured = null;
-    $('aiOutput').value = '';
-
     if (isStructured) {
-      setStatus('aiStatus', '正在生成结构化结果...');
+      setStatus('aiStatus', '正在分析选中内容...');
       try {
         var res = await apiPost('/ai', payload);
         state.lastStructured = res.structured;
-        $('aiOutput').value = res.structured ? JSON.stringify(res.structured, null, 2) : (res.text || '');
-        setStatus('aiStatus', '完成 · ' + (res.backend || ''), 'ok');
+        if (task === 'review' && Array.isArray(res.structured) && res.structured.length) {
+          renderReviewCards(res.structured);
+          var n = applyWriterComments(res.structured);
+          syncOutputView();
+          setStatus('aiStatus', '已自动写入 ' + n + ' 条原生批注（点击卡片可定位）', 'ok');
+        } else {
+          $('aiOutput').value = res.structured ? JSON.stringify(res.structured, null, 2) : (res.text || '');
+          state.viewMode = 'edit';
+          syncOutputView();
+          setStatus('aiStatus', '完成 · ' + (res.backend || ''), 'ok');
+        }
       } catch (e) {
         setStatus('aiStatus', '失败: ' + e.message, 'err');
       }
       return;
     }
 
-    // Multi-turn chat mode
     if ($('chkMultiTurn').checked) {
       state.chat.push({ role: 'user', content: input });
       payload.messages = state.chat.slice(-10);
@@ -340,10 +534,7 @@
     try {
       var resp = await fetch(BASE + '/ai/stream', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-WPS-Token': getToken()
-        },
+        headers: { 'Content-Type': 'application/json', 'X-WPS-Token': getToken() },
         body: JSON.stringify(payload),
         signal: state.abortCtrl.signal
       });
@@ -367,7 +558,12 @@
             if (ev.delta) {
               full += ev.delta;
               $('aiOutput').value = full;
-              $('aiOutput').scrollTop = $('aiOutput').scrollHeight;
+              if (state.viewMode === 'diff') {
+                $('diffView').textContent = full;
+                $('diffView').scrollTop = $('diffView').scrollHeight;
+              } else {
+                $('aiOutput').scrollTop = $('aiOutput').scrollHeight;
+              }
             }
             if (ev.done && ev.backend) backend = ev.backend;
           } catch (pe) {
@@ -378,13 +574,19 @@
       if ($('chkMultiTurn').checked && full) {
         state.chat.push({ role: 'assistant', content: full });
       }
-      setStatus('aiStatus', '完成 · ' + backend, 'ok');
-    } catch (e) {
-      if (e.name === 'AbortError') {
-        setStatus('aiStatus', '已手动中止', '');
+      syncOutputView();
+      var diffLen = full.length - input.length;
+      $('deltaBadge').textContent = input.length + ' → ' + full.length + ' 字 (' + (diffLen >= 0 ? '+' : '') + diffLen + ')';
+      $('deltaBadge').style.display = 'inline-flex';
+
+      if ($('chkAutoApply').checked && full && state.app === 'wps') {
+        applyWriterText(full, 'track');
       } else {
-        setStatus('aiStatus', '失败: ' + e.message, 'err');
+        setStatus('aiStatus', '完成 · ' + backend, 'ok');
       }
+    } catch (e) {
+      if (e.name === 'AbortError') setStatus('aiStatus', '已中止', '');
+      else setStatus('aiStatus', '失败: ' + e.message, 'err');
     } finally {
       $('btnStop').style.display = 'none';
       state.abortCtrl = null;
@@ -451,7 +653,11 @@
           var btn = document.createElement('button');
           btn.className = 'primary';
           btn.textContent = '运行';
-          btn.onclick = function () { runPreset(p); };
+          btn.onclick = function () {
+            if (p.action === 'vision_table') { switchTab('vision'); $('btnVisTable').click(); return; }
+            switchTab('ai');
+            runAiTask(p.action === 'stream' ? 'custom' : p.action, p.prompt);
+          };
           div.appendChild(left);
           div.appendChild(btn);
           box.appendChild(div);
@@ -462,21 +668,7 @@
     }
   }
 
-  async function runPreset(p) {
-    if (p.action === 'vision_table') {
-      switchTab('vision');
-      $('btnVisTable').click();
-      return;
-    }
-    switchTab('ai');
-    if (p.action === 'stream') {
-      await runAiTask('custom', p.prompt);
-    } else {
-      await runAiTask(p.action, p.prompt);
-    }
-  }
-
-  // ---- Settings ----
+  // ---- Settings & Pure Mode ----
   async function loadConfig() {
     try {
       var c = await apiGet('/config');
@@ -531,10 +723,20 @@
     }
   }
 
-  // ---- Health & Tabs ----
+  async function refreshPurifyStatus() {
+    try {
+      var st = await apiGet('/purify/status');
+      var parts = [];
+      parts.push(st.telemetryDisabled ? '遥测已关' : '遥测开启');
+      parts.push(st.docerMallDisabled ? '推广已关' : '推广开启');
+      parts.push('伴生进程 ' + (st.runningBloatProcs || 0));
+      setStatus('purifyStatus', parts.join(' · '), st.telemetryDisabled ? 'ok' : '');
+    } catch (e) {}
+  }
+
   async function refreshHealth() {
     state.app = detectApp();
-    $('appBadge').textContent = state.app.toUpperCase();
+    updateAppVisibility();
     try {
       var h = await fetch(BASE + '/health').then(function (r) { return r.json(); });
       $('svcDot').className = 'dot ok';
@@ -546,14 +748,12 @@
   }
 
   function switchTab(name) {
-    var tabs = document.querySelectorAll('.tab');
-    for (var i = 0; i < tabs.length; i++) {
-      tabs[i].classList.toggle('active', tabs[i].getAttribute('data-tab') === name);
-    }
-    var panels = document.querySelectorAll('.panel');
-    for (var j = 0; j < panels.length; j++) {
-      panels[j].classList.toggle('active', panels[j].id === 'tab-' + name);
-    }
+    document.querySelectorAll('.tab').forEach(function (t) {
+      t.classList.toggle('active', t.getAttribute('data-tab') === name);
+    });
+    document.querySelectorAll('.panel').forEach(function (p) {
+      p.classList.toggle('active', p.id === 'tab-' + name);
+    });
   }
 
   // ---- Bind Events ----
@@ -565,21 +765,62 @@
     b.onclick = function () { runAiTask(b.getAttribute('data-task')); };
   });
 
-  $('btnStop').onclick = function () { if (state.abortCtrl) state.abortCtrl.abort(); };
-  $('btnReadSel').onclick = function () {
-    var s = readSelection();
-    if (s) $('aiInput').value = s;
-    else setStatus('aiStatus', '当前未选中文字', 'err');
+  $('btnRunCmd').onclick = function () {
+    var cmd = $('customPrompt').value.trim();
+    runAiTask(cmd ? 'custom' : 'polish', cmd);
   };
-  $('btnReadAll').onclick = function () {
-    var s = readAllContext();
-    if (s) $('aiInput').value = s;
-    else setStatus('aiStatus', '未读取到内容', 'err');
+  $('customPrompt').addEventListener('keydown', function (e) {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      $('btnRunCmd').click();
+    }
+  });
+
+  $('btnStop').onclick = function () { if (state.abortCtrl) state.abortCtrl.abort(); };
+  $('btnToggleManual').onclick = function () {
+    state.manualMode = !state.manualMode;
+    $('manualInput').style.display = state.manualMode ? 'block' : 'none';
+    $('btnToggleManual').classList.toggle('primary', state.manualMode);
+    if (state.manualMode) {
+      $('selPill').textContent = '手动输入模式';
+      $('manualInput').focus();
+    } else {
+      pollSelection();
+    }
+  };
+  $('btnUseFull').onclick = function () {
+    state.useFullNext = !state.useFullNext;
+    $('btnUseFull').classList.toggle('primary', state.useFullNext);
+    pollSelection();
   };
   $('btnClearChat').onclick = function () {
     state.chat = [];
     $('aiOutput').value = '';
-    setStatus('aiStatus', '已开启新对话', '');
+    $('diffView').textContent = '';
+    $('reviewView').innerHTML = '';
+    $('deltaBadge').style.display = 'none';
+    setStatus('aiStatus', '', '');
+  };
+
+  $('btnViewDiff').onclick = function () { state.viewMode = 'diff'; syncOutputView(); };
+  $('btnViewEdit').onclick = function () { state.viewMode = 'edit'; syncOutputView(); };
+
+  $('btnApplyTrack').onclick = function () { applyWriterText($('aiOutput').value, 'track'); };
+  $('btnApplyReplace').onclick = function () { applyWriterText($('aiOutput').value, 'replace'); };
+  $('btnApplyInsert').onclick = function () { applyWriterText($('aiOutput').value, 'insert'); };
+  $('btnApplyEt').onclick = function () { applyEtTable(state.lastStructured); };
+  $('btnApplyWpp').onclick = function () { applyWppNotes(state.lastStructured); };
+  $('btnUndo').onclick = function () {
+    try {
+      var doc = window.Application && window.Application.ActiveDocument;
+      if (doc) { doc.Undo(1); setStatus('aiStatus', '已撤销上次写入', 'ok'); }
+    } catch (e) {
+      setStatus('aiStatus', '请直接在文档中按 Ctrl+Z 撤销', '');
+    }
+  };
+  $('btnCopyOut').onclick = function () {
+    navigator.clipboard.writeText($('aiOutput').value || '');
+    setStatus('aiStatus', '已复制', 'ok');
   };
 
   $('btnAddRef').onclick = async function () {
@@ -592,28 +833,10 @@
       renderRefs();
       $('refPath').value = '';
       setStatus('aiStatus', '已挂载参考文档', 'ok');
-    } catch (e) {
-      setStatus('aiStatus', '挂载失败: ' + e.message, 'err');
-    }
+    } catch (e) { setStatus('aiStatus', '挂载失败: ' + e.message, 'err'); }
   };
   $('btnClearRef').onclick = async function () {
-    try {
-      await apiPost('/refs/clear', {});
-      state.refs = [];
-      renderRefs();
-      setStatus('aiStatus', '已清空参考文档', '');
-    } catch (e) {}
-  };
-
-  $('btnApplyTrack').onclick = function () { applyWriterText($('aiOutput').value, 'track'); };
-  $('btnApplyReplace').onclick = function () { applyWriterText($('aiOutput').value, 'replace'); };
-  $('btnApplyInsert').onclick = function () { applyWriterText($('aiOutput').value, 'insert'); };
-  $('btnApplyComments').onclick = function () { applyWriterComments(state.lastStructured); };
-  $('btnApplyEt').onclick = function () { applyEtTable(state.lastStructured); };
-  $('btnApplyWpp').onclick = function () { applyWppNotes(state.lastStructured); };
-  $('btnCopyOut').onclick = function () {
-    navigator.clipboard.writeText($('aiOutput').value || '');
-    setStatus('aiStatus', '已复制', 'ok');
+    try { await apiPost('/refs/clear', {}); state.refs = []; renderRefs(); } catch (e) {}
   };
 
   $('btnOcrClip').onclick = async function () {
@@ -622,12 +845,9 @@
     try {
       var j = await apiPost('/ocrclip', {});
       $('ocrOutput').value = j.text || '';
-      setStatus('ocrStatus', '完成 · ' + (j.elapsedMs || 0) + 'ms (' + (j.source || 'clipboard') + ')', 'ok');
-    } catch (e) {
-      setStatus('ocrStatus', '失败: ' + e.message, 'err');
-    }
+      setStatus('ocrStatus', '完成 · ' + (j.elapsedMs || 0) + 'ms', 'ok');
+    } catch (e) { setStatus('ocrStatus', '失败: ' + e.message, 'err'); }
   };
-
   $('btnVisTable').onclick = async function () {
     setStatus('ocrStatus', '多模态解析表格中...');
     state.lastOcrStructured = null;
@@ -636,22 +856,16 @@
       state.lastOcrStructured = j.structured;
       $('ocrOutput').value = j.structured ? JSON.stringify(j.structured, null, 2) : (j.text || '');
       setStatus('ocrStatus', '表格解析完成 · ' + (j.backend || ''), 'ok');
-    } catch (e) {
-      setStatus('ocrStatus', '失败: ' + e.message, 'err');
-    }
+    } catch (e) { setStatus('ocrStatus', '失败: ' + e.message, 'err'); }
   };
-
   $('btnVisFormula').onclick = async function () {
     setStatus('ocrStatus', '多模态识别公式中...');
     try {
       var j = await apiPost('/vision', { mode: 'formula' });
       $('ocrOutput').value = j.text || '';
       setStatus('ocrStatus', 'LaTeX 识别完成 · ' + (j.backend || ''), 'ok');
-    } catch (e) {
-      setStatus('ocrStatus', '失败: ' + e.message, 'err');
-    }
+    } catch (e) { setStatus('ocrStatus', '失败: ' + e.message, 'err'); }
   };
-
   $('btnOcrPath').onclick = async function () {
     var p = $('imgPath').value.trim();
     if (!p) return;
@@ -660,9 +874,7 @@
       var j = await apiPost('/ocrpath', { path: p });
       $('ocrOutput').value = j.text || '';
       setStatus('ocrStatus', '完成 · ' + (j.elapsedMs || 0) + 'ms', 'ok');
-    } catch (e) {
-      setStatus('ocrStatus', '失败: ' + e.message, 'err');
-    }
+    } catch (e) { setStatus('ocrStatus', '失败: ' + e.message, 'err'); }
   };
 
   var dz = $('dropZone');
@@ -670,30 +882,19 @@
   $('fileInput').onchange = function (e) { if (e.target.files[0]) ocrUploadFile(e.target.files[0]); };
   dz.ondragover = function (e) { e.preventDefault(); dz.classList.add('over'); };
   dz.ondragleave = function () { dz.classList.remove('over'); };
-  dz.ondrop = function (e) {
-    e.preventDefault();
-    dz.classList.remove('over');
-    if (e.dataTransfer.files[0]) ocrUploadFile(e.dataTransfer.files[0]);
-  };
+  dz.ondrop = function (e) { e.preventDefault(); dz.classList.remove('over'); if (e.dataTransfer.files[0]) ocrUploadFile(e.dataTransfer.files[0]); };
   document.addEventListener('paste', function (e) {
     var items = (e.clipboardData || {}).items || [];
     for (var i = 0; i < items.length; i++) {
-      if (items[i].type && items[i].type.indexOf('image/') === 0) {
-        ocrUploadFile(items[i].getAsFile());
-        break;
-      }
+      if (items[i].type && items[i].type.indexOf('image/') === 0) { ocrUploadFile(items[i].getAsFile()); break; }
     }
   });
 
   $('btnOcrInsert').onclick = function () {
     var txt = $('ocrOutput').value;
     if (!txt) return;
-    try {
-      window.Application.Selection.TypeText(txt);
-      setStatus('ocrStatus', '已插入光标处', 'ok');
-    } catch (e) {
-      setStatus('ocrStatus', '插入失败: ' + e.message, 'err');
-    }
+    try { window.Application.Selection.TypeText(txt); setStatus('ocrStatus', '已插入光标处', 'ok'); }
+    catch (e) { setStatus('ocrStatus', '插入失败: ' + e.message, 'err'); }
   };
   $('btnOcrTableInsert').onclick = function () { insertNativeTable(state.lastOcrStructured, 'ocrStatus'); };
   $('btnOcrProofread').onclick = async function () {
@@ -704,25 +905,14 @@
       var j = await apiPost('/ai', { task: 'proofread', text: txt });
       $('ocrOutput').value = j.text || txt;
       setStatus('ocrStatus', '校对完成 · ' + (j.backend || ''), 'ok');
-    } catch (e) {
-      setStatus('ocrStatus', '校对失败: ' + e.message, 'err');
-    }
+    } catch (e) { setStatus('ocrStatus', '校对失败: ' + e.message, 'err'); }
   };
-  $('btnOcrCopy').onclick = function () {
-    navigator.clipboard.writeText($('ocrOutput').value || '');
-    setStatus('ocrStatus', '已复制', 'ok');
-  };
+  $('btnOcrCopy').onclick = function () { navigator.clipboard.writeText($('ocrOutput').value || ''); setStatus('ocrStatus', '已复制', 'ok'); };
 
   $('btnUnloadTop').onclick = async function () {
-    try {
-      await apiPost('/unload', {});
-      refreshHealth();
-      setStatus('aiStatus', '已释放本地模型显存', 'ok');
-    } catch (e) {
-      setStatus('aiStatus', '释放失败: ' + e.message, 'err');
-    }
+    try { await apiPost('/unload', {}); refreshHealth(); setStatus('aiStatus', '已释放显存', 'ok'); }
+    catch (e) { setStatus('aiStatus', '释放失败: ' + e.message, 'err'); }
   };
-
   $('btnSaveCfg').onclick = saveConfig;
   $('btnReloadCfg').onclick = loadConfig;
   $('btnTestAi').onclick = async function () {
@@ -731,50 +921,27 @@
       var j = await apiPost('/test-ai', {});
       setStatus('cfgStatus', '连通成功 · ' + j.latencyMs + 'ms · ' + j.backend, 'ok');
       refreshHealth();
-    } catch (e) {
-      setStatus('cfgStatus', '测试失败: ' + e.message, 'err');
-    }
+    } catch (e) { setStatus('cfgStatus', '测试失败: ' + e.message, 'err'); }
   };
-
-  async function refreshPurifyStatus() {
-    try {
-      var st = await apiGet('/purify/status');
-      var parts = [];
-      parts.push(st.telemetryDisabled ? '遥测已关' : '遥测开启');
-      parts.push(st.docerMallDisabled ? '推广已关' : '推广开启');
-      parts.push('离线规则 ' + (st.firewallRules || 0) + ' 条');
-      parts.push('伴生进程 ' + (st.runningBloatProcs || 0));
-      setStatus('purifyStatus', parts.join(' · '), st.firewallRules > 0 ? 'ok' : '');
-    } catch (e) {}
-  }
-
   $('btnPurifyApply').onclick = async function () {
     setStatus('purifyStatus', '正在应用洁净 WPS...');
     try {
       var j = await apiPost('/purify/apply', { blockOutbound: true });
-      var msg = '已生效（清理进程 ' + (j.killedBloatProcs || 0) + '，离线规则 ' + (j.firewallRulesAdded || 0) + '）';
-      if (j.firewallNeedsAdmin) msg += ' · 需管理员权限写入防火墙';
-      setStatus('purifyStatus', msg, 'ok');
+      setStatus('purifyStatus', '已生效（清理进程 ' + (j.killedBloatProcs || 0) + '）', 'ok');
       refreshPurifyStatus();
-    } catch (e) {
-      setStatus('purifyStatus', '失败: ' + e.message, 'err');
-    }
+    } catch (e) { setStatus('purifyStatus', '失败: ' + e.message, 'err'); }
   };
   $('btnPurifyRestore').onclick = async function () {
-    setStatus('purifyStatus', '正在恢复...');
-    try {
-      await apiPost('/purify/restore', {});
-      setStatus('purifyStatus', '已恢复 WPS 默认联网与推广设置', 'ok');
-      refreshPurifyStatus();
-    } catch (e) {
-      setStatus('purifyStatus', '恢复失败: ' + e.message, 'err');
-    }
+    try { await apiPost('/purify/restore', {}); setStatus('purifyStatus', '已恢复默认', 'ok'); refreshPurifyStatus(); }
+    catch (e) { setStatus('purifyStatus', '恢复失败: ' + e.message, 'err'); }
   };
 
   refreshHealth();
+  pollSelection();
   loadPresets();
   loadRefs();
   loadConfig();
   refreshPurifyStatus();
+  setInterval(pollSelection, 350);
   setInterval(refreshHealth, 8000);
 })();

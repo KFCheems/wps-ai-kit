@@ -1,6 +1,6 @@
 [package]
 name = "wps-ai-kit"
-version = "2.1.0"
+version = "2.2.0"
 edition = "2021"
 description = "Pure-Rust native AI, WinRT OCR, Multimodal Vision, RAG & Track-Changes engine for WPS Office (Writer / Spreadsheets / Presentation)"
 license = "MIT"
