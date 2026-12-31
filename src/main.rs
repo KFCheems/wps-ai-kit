@@ -8,6 +8,7 @@ mod presets;
 mod privacy;
 mod purify;
 mod rag;
+mod tls;
 mod tray;
 mod workspace;
 
@@ -34,6 +35,8 @@ const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 struct AppState {
     root_dir: PathBuf,
     token: String,
+    https_ready: bool,
+    https_port: u16,
     llama: Arc<Mutex<LlamaState>>,
     refs: Mutex<Vec<RefDoc>>,
     ws: Mutex<WorkspaceState>,
@@ -193,11 +196,57 @@ fn handle_request(mut req: Request, state: Arc<AppState>) {
                 "provider": cfg.provider,
                 "llama": llama_ok,
                 "wpsRunning": wps_active,
+                "httpsReady": state.https_ready,
+                "httpsPort": state.https_port,
                 "refCount": ref_count,
                 "idleUnloadMinutes": cfg.idle_unload_minutes,
                 "pid": std::process::id()
             }),
         );
+        return;
+    }
+
+    if method == Method::Get && path.starts_with("/addin/") {
+        let rel = path.trim_start_matches("/addin/");
+        if rel == "js/token.js" {
+            let js = format!("window.WPS_AI_TOKEN = '{}';\n", state.token);
+            let mut resp = Response::from_string(js).with_status_code(StatusCode(200));
+            if let Ok(h) = Header::from_bytes("Content-Type", "application/javascript; charset=utf-8") {
+                resp.add_header(h);
+            }
+            if let Ok(h) = Header::from_bytes("Cache-Control", "no-store") {
+                resp.add_header(h);
+            }
+            add_cors_headers(&mut resp, &origin);
+            let _ = req.respond(resp);
+            return;
+        }
+        if rel.contains("..") || rel.contains('\\') || rel.is_empty() {
+            respond_json(req, &origin, 400, json!({ "error": "invalid path" }));
+            return;
+        }
+        let target = state.root_dir.join("addin").join(rel);
+        match fs::read(&target) {
+            Ok(bytes) => {
+                let mime = match target.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase().as_str() {
+                    "html" | "htm" => "text/html; charset=utf-8",
+                    "js" => "application/javascript; charset=utf-8",
+                    "css" => "text/css; charset=utf-8",
+                    "png" => "image/png",
+                    "svg" => "image/svg+xml",
+                    "xml" => "application/xml; charset=utf-8",
+                    "json" => "application/json; charset=utf-8",
+                    _ => "application/octet-stream",
+                };
+                let mut resp = Response::from_data(bytes).with_status_code(StatusCode(200));
+                if let Ok(h) = Header::from_bytes("Content-Type", mime) {
+                    resp.add_header(h);
+                }
+                add_cors_headers(&mut resp, &origin);
+                let _ = req.respond(resp);
+            }
+            Err(_) => respond_json(req, &origin, 404, json!({ "error": "not found" })),
+        }
         return;
     }
 
@@ -575,9 +624,22 @@ fn main() {
     };
 
     let token = load_or_create_token(&root_dir);
+    let https_port: u16 = 18443;
+    let https_ready = match tls::spawn_https_proxy(&root_dir, cfg.port, https_port) {
+        Ok(()) => {
+            log_line(&root_dir, &format!("HTTPS Office gateway listening on 127.0.0.1:{}", https_port));
+            true
+        }
+        Err(e) => {
+            log_line(&root_dir, &format!("HTTPS Office gateway inactive: {}", e));
+            false
+        }
+    };
     let state = Arc::new(AppState {
         root_dir: root_dir.clone(),
         token,
+        https_ready,
+        https_port,
         llama: Arc::new(Mutex::new(LlamaState::default())),
         refs: Mutex::new(Vec::new()),
         ws: Mutex::new(WorkspaceState::default()),

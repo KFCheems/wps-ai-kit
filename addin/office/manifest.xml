@@ -1,0 +1,142 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<OfficeApp xmlns="http://schemas.microsoft.com/office/appforoffice/1.1" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:bt="http://schemas.microsoft.com/office/officeappbasictypes/1.0" xmlns:ov="http://schemas.microsoft.com/office/taskpaneappversionoverrides" xsi:type="TaskPaneApp">
+  <Id>9c2e8a41-7b3d-4f10-8e5a-6b1c9d3f4a21</Id>
+  <Version>3.2.0.0</Version>
+  <ProviderName>KFCheems</ProviderName>
+  <DefaultLocale>zh-CN</DefaultLocale>
+  <DisplayName DefaultValue="WPS AI Kit"/>
+  <Description DefaultValue="Local Pure-Rust AI, 0ms Audit, WinRT OCR and Agent for WPS and Microsoft Office"/>
+  <IconUrl DefaultValue="https://localhost:18443/addin/images/pane.png"/>
+  <HighResolutionIconUrl DefaultValue="https://localhost:18443/addin/images/pane.png"/>
+  <SupportUrl DefaultValue="https://localhost:18443/addin/ui/office-taskpane.html"/>
+  <AppDomains>
+    <AppDomain>https://localhost:18443</AppDomain>
+    <AppDomain>https://127.0.0.1:18443</AppDomain>
+  </AppDomains>
+  <Hosts>
+    <Host Name="Document"/>
+    <Host Name="Workbook"/>
+    <Host Name="Presentation"/>
+  </Hosts>
+  <DefaultSettings>
+    <SourceLocation DefaultValue="https://localhost:18443/addin/ui/office-taskpane.html"/>
+  </DefaultSettings>
+  <Permissions>ReadWriteDocument</Permissions>
+  <VersionOverrides xmlns="http://schemas.microsoft.com/office/taskpaneappversionoverrides" xsi:type="VersionOverridesV1_0">
+    <Hosts>
+      <Host xsi:type="Document">
+        <DesktopFormFactor>
+          <ExtensionPoint xsi:type="PrimaryCommandSurface">
+            <OfficeTab id="TabHome">
+              <Group id="WpsAiKit.WordGroup">
+                <Label resid="GroupLabel"/>
+                <Icon>
+                  <bt:Image size="16" resid="Icon16"/>
+                  <bt:Image size="32" resid="Icon32"/>
+                  <bt:Image size="80" resid="Icon80"/>
+                </Icon>
+                <Control xsi:type="Button" id="WpsAiKit.WordOpenPane">
+                  <Label resid="BtnLabel"/>
+                  <Supertip>
+                    <Title resid="BtnLabel"/>
+                    <Description resid="BtnTip"/>
+                  </Supertip>
+                  <Icon>
+                    <bt:Image size="16" resid="Icon16"/>
+                    <bt:Image size="32" resid="Icon32"/>
+                    <bt:Image size="80" resid="Icon80"/>
+                  </Icon>
+                  <Action xsi:type="ShowTaskpane">
+                    <TaskpaneId>WpsAiKitPane</TaskpaneId>
+                    <SourceLocation resid="PaneUrl"/>
+                  </Action>
+                </Control>
+              </Group>
+            </OfficeTab>
+          </ExtensionPoint>
+        </DesktopFormFactor>
+      </Host>
+      <Host xsi:type="Workbook">
+        <DesktopFormFactor>
+          <ExtensionPoint xsi:type="PrimaryCommandSurface">
+            <OfficeTab id="TabHome">
+              <Group id="WpsAiKit.ExcelGroup">
+                <Label resid="GroupLabel"/>
+                <Icon>
+                  <bt:Image size="16" resid="Icon16"/>
+                  <bt:Image size="32" resid="Icon32"/>
+                  <bt:Image size="80" resid="Icon80"/>
+                </Icon>
+                <Control xsi:type="Button" id="WpsAiKit.ExcelOpenPane">
+                  <Label resid="BtnLabel"/>
+                  <Supertip>
+                    <Title resid="BtnLabel"/>
+                    <Description resid="BtnTip"/>
+                  </Supertip>
+                  <Icon>
+                    <bt:Image size="16" resid="Icon16"/>
+                    <bt:Image size="32" resid="Icon32"/>
+                    <bt:Image size="80" resid="Icon80"/>
+                  </Icon>
+                  <Action xsi:type="ShowTaskpane">
+                    <TaskpaneId>WpsAiKitPane</TaskpaneId>
+                    <SourceLocation resid="PaneUrl"/>
+                  </Action>
+                </Control>
+              </Group>
+            </OfficeTab>
+          </ExtensionPoint>
+        </DesktopFormFactor>
+      </Host>
+      <Host xsi:type="Presentation">
+        <DesktopFormFactor>
+          <ExtensionPoint xsi:type="PrimaryCommandSurface">
+            <OfficeTab id="TabHome">
+              <Group id="WpsAiKit.PptGroup">
+                <Label resid="GroupLabel"/>
+                <Icon>
+                  <bt:Image size="16" resid="Icon16"/>
+                  <bt:Image size="32" resid="Icon32"/>
+                  <bt:Image size="80" resid="Icon80"/>
+                </Icon>
+                <Control xsi:type="Button" id="WpsAiKit.PptOpenPane">
+                  <Label resid="BtnLabel"/>
+                  <Supertip>
+                    <Title resid="BtnLabel"/>
+                    <Description resid="BtnTip"/>
+                  </Supertip>
+                  <Icon>
+                    <bt:Image size="16" resid="Icon16"/>
+                    <bt:Image size="32" resid="Icon32"/>
+                    <bt:Image size="80" resid="Icon80"/>
+                  </Icon>
+                  <Action xsi:type="ShowTaskpane">
+                    <TaskpaneId>WpsAiKitPane</TaskpaneId>
+                    <SourceLocation resid="PaneUrl"/>
+                  </Action>
+                </Control>
+              </Group>
+            </OfficeTab>
+          </ExtensionPoint>
+        </DesktopFormFactor>
+      </Host>
+    </Hosts>
+    <Resources>
+      <bt:Images>
+        <bt:Image id="Icon16" DefaultValue="https://localhost:18443/addin/images/pane.png"/>
+        <bt:Image id="Icon32" DefaultValue="https://localhost:18443/addin/images/pane.png"/>
+        <bt:Image id="Icon80" DefaultValue="https://localhost:18443/addin/images/pane.png"/>
+      </bt:Images>
+      <bt:Urls>
+        <bt:Url id="PaneUrl" DefaultValue="https://localhost:18443/addin/ui/office-taskpane.html"/>
+      </bt:Urls>
+      <bt:ShortStrings>
+        <bt:String id="GroupLabel" DefaultValue="WPS AI Kit"/>
+        <bt:String id="BtnLabel" DefaultValue="AI 侧边栏"/>
+      </bt:ShortStrings>
+      <bt:LongStrings>
+        <bt:String id="BtnTip" DefaultValue="打开本地纯 Rust AI 助手、0ms 硬审计与原生智能体"/>
+      </bt:LongStrings>
+    </Resources>
+  </VersionOverrides>
+</OfficeApp>

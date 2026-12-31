@@ -50,7 +50,13 @@ pub fn is_wps_running() -> bool {
                     .position(|&c| c == 0)
                     .unwrap_or(entry.szExeFile.len());
                 let name = String::from_utf16_lossy(&entry.szExeFile[..len]).to_ascii_lowercase();
-                if name == "wps.exe" || name == "et.exe" || name == "wpp.exe" {
+                if name == "wps.exe"
+                    || name == "et.exe"
+                    || name == "wpp.exe"
+                    || name == "winword.exe"
+                    || name == "excel.exe"
+                    || name == "powerpnt.exe"
+                {
                     found = true;
                     break;
                 }
@@ -195,7 +201,7 @@ pub fn spawn_tray(on_unload: Arc<dyn Fn() + Send + Sync>, on_exit: Arc<dyn Fn() 
         TRAY_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
 
         let mut tip = [0u16; 128];
-        let tip_w = to_wide("wps-ai-kit v2.3 (跟随 WPS 自动启停)");
+        let tip_w = to_wide("wps-ai-kit v3.2 (WPS + Microsoft Office)");
         let copy_len = tip_w.len().min(127);
         tip[..copy_len].copy_from_slice(&tip_w[..copy_len]);
 

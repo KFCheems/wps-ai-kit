@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>WPS AI Kit for Office v3.2</title>
+<script src="https://appsforoffice.microsoft.com/lib/1/hosted/office.js"></script>
+<style>
+  :root { --bg:#f6f8fb; --card:#fff; --line:#e2e8f0; --text:#0f172a; --muted:#64748b; --accent:#2563eb; --danger:#dc2626; --ok:#16a34a; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:13px/1.45 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif; background:var(--bg); color:var(--text); }
+  .topbar { display:flex; align-items:center; justify-content:space-between; padding:8px 10px; background:var(--card); border-bottom:1px solid var(--line); }
+  .brand { font-weight:700; display:flex; align-items:center; gap:6px; }
+  .badge { font-size:11px; padding:1px 6px; border-radius:99px; background:#eff6ff; color:var(--accent); font-weight:600; }
+  .dot { width:8px; height:8px; border-radius:50%; background:#94a3b8; display:inline-block; }
+  .dot.ok { background:var(--ok); } .dot.err { background:var(--danger); }
+  .tabs { display:flex; background:var(--card); border-bottom:1px solid var(--line); }
+  .tab { flex:1; text-align:center; padding:7px 4px; font-size:12px; font-weight:600; color:var(--muted); cursor:pointer; border-bottom:2px solid transparent; }
+  .tab.active { color:var(--accent); border-bottom-color:var(--accent); }
+  .panel { display:none; padding:10px; } .panel.active { display:block; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:8px; margin-bottom:8px; }
+  .row { display:flex; gap:6px; flex-wrap:wrap; align-items:center; margin-bottom:6px; } .row:last-child { margin-bottom:0; }
+  button { border:1px solid var(--line); background:#fff; color:var(--text); border-radius:6px; padding:5px 9px; font-size:12px; cursor:pointer; }
+  button.primary { background:var(--accent); color:#fff; border-color:var(--accent); }
+  button.danger { color:var(--danger); border-color:#fecaca; background:#fef2f2; }
+  button.sm { padding:3px 7px; font-size:11px; }
+  textarea, input { width:100%; border:1px solid var(--line); border-radius:6px; padding:6px 8px; font:inherit; }
+  textarea { resize:vertical; min-height:90px; }
+  .out { min-height:130px; background:#fafcff; }
+  .sel-pill { font-size:11px; font-weight:600; color:var(--accent); background:#dbeafe; padding:1px 7px; border-radius:99px; }
+  .sel-pill.empty { color:var(--muted); background:#e2e8f0; }
+  .sel-preview { font-size:12px; color:#334155; margin-top:4px; }
+  .chip { font-size:11px; padding:2px 7px; border-radius:99px; background:#f1f5f9; color:#334155; }
+  .status { font-size:11px; color:var(--muted); min-height:16px; margin-top:4px; }
+  .status.ok { color:var(--ok); } .status.err { color:var(--danger); }
+  .review-list { display:flex; flex-direction:column; gap:6px; max-height:180px; overflow-y:auto; }
+  .review-item { border:1px solid #fde68a; background:#fffbeb; border-radius:6px; padding:6px 8px; }
+  .review-quote { font-size:11px; color:#92400e; font-weight:600; }
+  .review-issue { font-size:12px; color:#0f172a; margin-top:2px; }
+</style>
+</head>
+<body>
+  <div class="topbar">
+    <div class="brand"><span id="svcDot" class="dot"></span><span>WPS AI Kit</span><span id="appBadge" class="badge">OFFICE</span></div>
+    <span id="modelBadge" class="chip">--</span>
+  </div>
+  <div class="tabs">
+    <div class="tab active" data-tab="ai">AI 助手</div>
+    <div class="tab" data-tab="agent">智能体</div>
+    <div class="tab" data-tab="audit">硬审计</div>
+    <div class="tab" data-tab="ocr">OCR</div>
+  </div>
+  <div id="tab-ai" class="panel active">
+    <div class="card">
+      <div class="row" style="justify-content:space-between">
+        <span id="selPill" class="sel-pill empty">等待读取选区...</span>
+        <button id="btnRefreshSel" class="sm">读取选区</button>
+      </div>
+      <div id="selPreview" class="sel-preview"></div>
+      <textarea id="manualInput" style="min-height:48px;margin-top:6px" placeholder="可选手动输入（留空自动读取当前选区）..."></textarea>
+    </div>
+    <div class="card">
+      <div class="row">
+        <input id="customPrompt" placeholder="输入改写指令，Enter 执行..." style="flex:1">
+        <button id="btnRunCmd" class="primary">执行</button>
+        <button id="btnStop" class="danger" style="display:none">停止</button>
+      </div>
+      <div class="row">
+        <button class="primary sm" data-task="polish">润色</button>
+        <button class="primary sm" data-task="shorten">精简</button>
+        <button class="sm" data-task="expand">扩写</button>
+        <button class="primary sm" data-task="translate">翻译</button>
+        <button class="sm" data-task="review">审阅</button>
+      </div>
+      <div id="aiStatus" class="status"></div>
+    </div>
+    <div class="card">
+      <textarea id="aiOutput" class="out" placeholder="流式生成结果..."></textarea>
+      <div class="row" style="margin-top:6px">
+        <button id="btnApplyTrack" class="primary">修订替换</button>
+        <button id="btnApplyDirect">直接覆盖</button>
+        <button id="btnCopyOut">复制</button>
+      </div>
+    </div>
+  </div>
+  <div id="tab-agent" class="panel">
+    <div class="card">
+      <div class="row">
+        <input id="agentInput" placeholder="让智能体直接读写 Word/Excel/PPT..." style="flex:1">
+        <button id="btnAgentRun" class="primary">运行</button>
+        <button id="btnAgentStop" class="danger" style="display:none">停止</button>
+      </div>
+      <div class="row">
+        <button class="sm" data-agent-prompt="先执行 run_deterministic_audit 检查文档，再把发现的问题批量写入 Word 批注并汇总">体检并插批注</button>
+        <button class="sm" data-agent-prompt="读取文档大纲与第 1 个表格，核对数量汇总并指出异常">核对首个表格</button>
+      </div>
+      <div id="agentStatus" class="status">就绪 · 原生 Office.js 工具调用</div>
+    </div>
+    <div class="card"><div id="agentLog" class="review-list"></div></div>
+    <div class="card"><textarea id="agentAnswer" class="out" readonly placeholder="智能体回复..."></textarea></div>
+  </div>
+  <div id="tab-audit" class="panel">
+    <div class="card">
+      <div class="row">
+        <button id="btnRunAudit" class="primary">0ms 本地硬审计</button>
+        <button id="btnAuditComment">写入 Word 批注</button>
+      </div>
+      <div id="auditStatus" class="status">检查分项求和、表格合计、序号断层与占位符</div>
+    </div>
+    <div class="card"><div id="auditList" class="review-list"></div></div>
+  </div>
+  <div id="tab-ocr" class="panel">
+    <div class="card">
+      <div class="row">
+        <button id="btnClipOcr" class="primary">剪贴板 WinRT OCR</button>
+        <button id="btnOcrInsert">插入到光标</button>
+      </div>
+      <div id="ocrStatus" class="status"></div>
+      <textarea id="ocrOut" class="out" style="margin-top:6px" placeholder="识别文本..."></textarea>
+    </div>
+  </div>
+  <script src="../js/token.js"></script>
+  <script src="../js/office-host.js"></script>
+  <script src="../js/office-app.js"></script>
+</body>
+</html>

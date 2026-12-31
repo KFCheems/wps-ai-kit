@@ -11,3 +11,6 @@ addin/js/token.js
 *.log
 *.zip
 wps-ai-kit.exe 
+
+certs/
+
