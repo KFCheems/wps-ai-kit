@@ -10,25 +10,9 @@
   let lastAiOutput = '';
   let lastAuditIssues = [];
   let agentHistory = [];
-  let isPinned = true;
-
-  function renderPinBtn() {
-    const btn = $('btnPin');
-    if (!btn) return;
-    btn.classList.toggle('active', isPinned);
-    btn.textContent = isPinned ? '已置顶' : '置顶';
-  }
-
-  async function syncPinState() {
-    try {
-      const res = await api('/office/pin');
-      isPinned = !!res.pinned;
-      renderPinBtn();
-      if (isPinned) {
-        await api('/office/pin', 'POST', { pinned: true });
-      }
-    } catch (_) {}
-  }
+  let pinMode = 'smart';
+  let loadedConfig = null;
+  let autoStartEnabled = false;
 
   const $ = (id) => document.getElementById(id);
 
@@ -41,19 +25,14 @@
   }
 
   async function api(path, method = 'GET', body = null) {
-    const opts = {
-      method,
-      headers: { 'x-wps-token': TOKEN },
-    };
+    const opts = { method, headers: { 'x-wps-token': TOKEN } };
     if (body !== null) {
       opts.headers['Content-Type'] = 'application/json';
       opts.body = JSON.stringify(body);
     }
     const resp = await fetch(BASE + path, opts);
     const data = await resp.json().catch(() => ({}));
-    if (!resp.ok) {
-      throw new Error(data.error || ('HTTP ' + resp.status));
-    }
+    if (!resp.ok) throw new Error(data.error || ('HTTP ' + resp.status));
     return data;
   }
 
@@ -62,6 +41,21 @@
       .replace(/&/g, '&amp;')
       .replace(/</g, '&lt;')
       .replace(/>/g, '&gt;');
+  }
+
+  function renderPinBtn() {
+    const btn = $('btnPin');
+    if (!btn) return;
+    btn.classList.toggle('active', pinMode !== 'off');
+    btn.textContent = pinMode === 'always' ? '全局置顶' : pinMode === 'smart' ? '智能置顶' : '未置顶';
+  }
+
+  async function syncPinState() {
+    try {
+      const res = await api('/office/pin');
+      pinMode = res.mode || (res.pinned ? 'smart' : 'off');
+      renderPinBtn();
+    } catch (_) {}
   }
 
   function renderDiffHtml(oldStr, newStr) {
@@ -94,11 +88,9 @@
         i++;
         j++;
       } else if (dp[(i + 1) * (m + 1) + j] >= dp[i * (m + 1) + (j + 1)]) {
-        html += '<span class="diff-del">' + escapeHtml(a[i]) + '</span>';
-        i++;
+        html += '<span class="diff-del">' + escapeHtml(a[i++]) + '</span>';
       } else {
-        html += '<span class="diff-ins">' + escapeHtml(b[j]) + '</span>';
-        j++;
+        html += '<span class="diff-ins">' + escapeHtml(b[j++]) + '</span>';
       }
     }
     while (i < n) html += '<span class="diff-del">' + escapeHtml(a[i++]) + '</span>';
@@ -125,7 +117,6 @@
       const flagRow = $('flagRow');
       const compatBadge = $('compatBadge');
       const restrictBadge = $('restrictBadge');
-      const revBadge = $('revBadge');
 
       if (!st.active) {
         badge.className = 'badge none';
@@ -141,22 +132,22 @@
       badge.textContent = st.host === 'word' ? 'Word' : st.host === 'excel' ? 'Excel' : st.host === 'powerpoint' ? 'PPT' : st.host;
       const dName = st.docName || st.document || '(未命名文档)';
       docName.textContent = dName;
-      const selStr = typeof st.selectionText === 'string' ? st.selectionText : (st.selection || '');
+      const selStr = typeof st.selectionText === 'string' ? st.selectionText : '';
       const selLen = typeof st.selectionLen === 'number' ? st.selectionLen : selStr.length;
       selMeta.textContent = st.host === 'excel'
         ? (st.address || '')
-        : (selLen > 0 ? ('已选 ' + selLen + ' 字') : '未选中');
+        : st.host === 'powerpoint'
+          ? ('第 ' + (st.slideIndex || 1) + '/' + (st.slides || 1) + ' 页')
+          : (selLen > 0 ? ('已选 ' + selLen + ' 字') : '');
 
       const isDocCompat = st.host === 'word' && /\.doc$/i.test(dName);
       const isRestricted = st.host === 'word' && st.writable === false;
-      const showFlags = isDocCompat || isRestricted;
-      flagRow.style.display = showFlags ? 'flex' : 'none';
+      flagRow.style.display = (isDocCompat || isRestricted) ? 'flex' : 'none';
       compatBadge.style.display = isDocCompat ? 'inline-flex' : 'none';
       restrictBadge.style.display = isRestricted ? 'inline-flex' : 'none';
       if (isRestricted) {
         restrictBadge.textContent = '编辑受限 (' + (st.protectionMode || '受保护') + ')';
       }
-      revBadge.style.display = 'none';
 
       if (selStr !== lastSelText) {
         lastSelText = selStr;
@@ -167,6 +158,28 @@
     } catch (_) {}
   }
 
+  // Topbar actions
+  $('btnDock').addEventListener('click', async () => {
+    try {
+      const r = await api('/office/dock', 'POST', {});
+      toast(r.docked ? '已贴边吸附到 Office 右侧' : '未检测到可吸附窗口');
+    } catch (e) {
+      toast('贴边失败: ' + e.message);
+    }
+  });
+
+  $('btnPin').addEventListener('click', async () => {
+    const next = pinMode === 'smart' ? 'always' : pinMode === 'always' ? 'off' : 'smart';
+    try {
+      const r = await api('/office/pin', 'POST', { mode: next });
+      pinMode = r.mode || next;
+      renderPinBtn();
+      toast(pinMode === 'smart' ? '已切为智能置顶 (切走 Office 自动退后)' : pinMode === 'always' ? '已切为全局置顶' : '已取消置顶');
+    } catch (e) {
+      toast('置顶切换失败: ' + e.message);
+    }
+  });
+
   // Tabs
   document.querySelectorAll('.tab').forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -174,13 +187,14 @@
       document.querySelectorAll('.pane').forEach((p) => p.classList.remove('active'));
       btn.classList.add('active');
       $('pane-' + btn.dataset.tab).classList.add('active');
+      if (btn.dataset.tab === 'settings') loadSettings();
     });
   });
 
   $('selInput').addEventListener('input', () => { selUserEdited = true; });
   $('btnSyncSel').addEventListener('click', () => {
     selUserEdited = false;
-    $('selInput').value = lastStatus.selectionText || lastStatus.selection || '';
+    $('selInput').value = lastStatus.selectionText || '';
     toast('已同步选区');
   });
   $('chkDiff').addEventListener('change', updateOutBox);
@@ -195,25 +209,19 @@
   async function runStreamRewrite() {
     const text = $('selInput').value.trim();
     const prompt = $('promptInput').value.trim() || '润色文字使其更专业流畅';
-    if (!text) {
-      toast('请先在文档中选中文字');
-      return;
-    }
+    if (!text) { toast('请先在文档中选中文字'); return; }
     $('btnGen').disabled = true;
     lastAiOutput = '';
     $('outBox').textContent = '生成中...';
     try {
       const resp = await fetch(BASE + '/ai/stream', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-wps-token': TOKEN,
-        },
+        headers: { 'Content-Type': 'application/json', 'x-wps-token': TOKEN },
         body: JSON.stringify({
           mode: 'rewrite',
           prompt,
           text,
-          context: lastStatus.docName || lastStatus.document || '',
+          context: lastStatus.docName || '',
         }),
       });
       if (!resp.ok) throw new Error('HTTP ' + resp.status);
@@ -253,10 +261,7 @@
   }
 
   $('btnGen').addEventListener('click', runStreamRewrite);
-  $('promptInput').addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') runStreamRewrite();
-  });
-
+  $('promptInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') runStreamRewrite(); });
   $('btnCopyOut').addEventListener('click', async () => {
     if (!lastAiOutput) return;
     await navigator.clipboard.writeText(lastAiOutput);
@@ -264,22 +269,15 @@
   });
 
   async function writeBack(trackChanges) {
-    if (!lastAiOutput.trim()) {
-      toast('没有可写回的内容');
-      return;
-    }
+    if (!lastAiOutput.trim()) { toast('没有可写回的内容'); return; }
     try {
-      const res = await api('/office/replace', 'POST', {
-        text: lastAiOutput,
-        trackChanges,
-      });
+      const res = await api('/office/replace', 'POST', { text: lastAiOutput, trackChanges });
       toast((res.tracked || res.trackChanges) ? '已按修订模式写回' : '已写回文档');
       selUserEdited = false;
     } catch (e) {
       toast('写回失败: ' + e.message);
     }
   }
-
   $('btnWriteTrack').addEventListener('click', () => writeBack(true));
   $('btnWriteDirect').addEventListener('click', () => writeBack(false));
   $('btnWriteComment').addEventListener('click', async () => {
@@ -295,56 +293,78 @@
     }
   });
 
-  // Audit
-  async function runAudit() {
+  // Audit & Reference Compare
+  function renderIssues(issues, summaryText) {
+    lastAuditIssues = issues || [];
+    $('auditSummary').textContent = summaryText;
+    $('btnCommentAll').disabled = lastAuditIssues.length === 0;
+    $('auditList').innerHTML = '';
+    if (lastAuditIssues.length === 0) {
+      $('auditList').innerHTML = '<div class="card">未发现异常项</div>';
+      return;
+    }
+    lastAuditIssues.forEach((it, idx) => {
+      const div = document.createElement('div');
+      const sev = (it.severity || 'warn').toLowerCase();
+      const detail = it.message || it.detail || it.suggestion || '';
+      div.className = 'issue ' + (sev === 'high' || sev === 'error' ? 'high' : sev === 'info' ? 'info' : '');
+      div.innerHTML =
+        '<div class="issue-head"><span>' + escapeHtml(it.title || it.category || ('问题 ' + (idx + 1))) +
+        '</span><button class="btn" data-i="' + idx + '" style="padding:2px 7px;font-size:11px">批注</button></div>' +
+        (it.quote ? '<div class="issue-quote">' + escapeHtml(it.quote) + '</div>' : '') +
+        '<div>' + escapeHtml(detail) + '</div>' +
+        (it.suggestion && it.suggestion !== detail ? '<div style="font-size:11.5px;color:#15803d">建议: ' + escapeHtml(it.suggestion) + '</div>' : '');
+      div.querySelector('button').addEventListener('click', async () => {
+        try {
+          const r = await api('/office/comments', 'POST', {
+            comments: [{
+              quote: it.quote || '',
+              comment: '[' + (it.category || '审校') + '] ' + detail + (it.suggestion ? ' | 建议: ' + it.suggestion : ''),
+            }],
+          });
+          toast('已写入 ' + (r.added || 0) + ' 条批注');
+        } catch (e) {
+          toast('批注失败: ' + e.message);
+        }
+      });
+      $('auditList').appendChild(div);
+    });
+  }
+
+  $('btnRunAudit').addEventListener('click', async () => {
     $('btnRunAudit').disabled = true;
     $('auditSummary').textContent = '扫描中...';
-    $('auditList').innerHTML = '';
     try {
       const res = await api('/office/audit', 'POST', {});
       const issues = res.issues || [];
-      lastAuditIssues = issues;
-      $('auditSummary').textContent =
-        (res.document || '当前文档') + ' · 共 ' + issues.length + ' 项 (' + (res.elapsedMs || 0) + 'ms)';
-      $('btnCommentAll').disabled = issues.length === 0;
-      if (issues.length === 0) {
-        $('auditList').innerHTML = '<div class="card">未发现确定性异常项</div>';
-        return;
-      }
-      issues.forEach((it, idx) => {
-        const div = document.createElement('div');
-        const sev = (it.severity || 'warn').toLowerCase();
-        const detail = it.message || it.detail || it.suggestion || '';
-        div.className = 'issue ' + (sev === 'high' || sev === 'error' ? 'high' : sev === 'info' ? 'info' : '');
-        div.innerHTML =
-          '<div class="issue-head"><span>' + escapeHtml(it.title || it.category || ('问题 ' + (idx + 1))) +
-          '</span><button class="btn" data-i="' + idx + '" style="padding:2px 7px;font-size:11px">批注</button></div>' +
-          (it.quote ? '<div class="issue-quote">' + escapeHtml(it.quote) + '</div>' : '') +
-          '<div>' + escapeHtml(detail) + '</div>' +
-          (it.suggestion && it.suggestion !== detail ? '<div style="font-size:11.5px;color:#15803d">建议: ' + escapeHtml(it.suggestion) + '</div>' : '');
-        div.querySelector('button').addEventListener('click', async () => {
-          try {
-            const r = await api('/office/comments', 'POST', {
-              comments: [{
-                quote: it.quote || '',
-                comment: '[' + (it.category || '体检') + '] ' + detail + (it.suggestion ? ' | 建议: ' + it.suggestion : ''),
-              }],
-            });
-            toast('已写入 ' + (r.added || 0) + ' 条批注');
-          } catch (e) {
-            toast('批注失败: ' + e.message);
-          }
-        });
-        $('auditList').appendChild(div);
-      });
+      renderIssues(issues, (res.docName || '当前文档') + ' · 共 ' + issues.length + ' 项 (高危 ' + (res.errorCount || 0) + ')');
     } catch (e) {
       $('auditSummary').textContent = '扫描失败: ' + e.message;
     } finally {
       $('btnRunAudit').disabled = false;
     }
-  }
+  });
 
-  $('btnRunAudit').addEventListener('click', runAudit);
+  $('btnCompareRef').addEventListener('click', async () => {
+    const refPath = $('refPathInput').value.trim();
+    const refText = $('refTextInput').value.trim();
+    if (!refPath && !refText) {
+      toast('请填写范本路径或粘贴范本条款');
+      return;
+    }
+    $('btnCompareRef').disabled = true;
+    $('auditSummary').textContent = 'AI 正在逐条比对...';
+    try {
+      const res = await api('/office/compare-ref', 'POST', { refPath, refText });
+      const issues = Array.isArray(res.issues) ? res.issues : [];
+      renderIssues(issues, '比对完成 · ' + (res.refName || '范本') + ' · 发现 ' + issues.length + ' 处差异');
+    } catch (e) {
+      $('auditSummary').textContent = '比对失败: ' + e.message;
+    } finally {
+      $('btnCompareRef').disabled = false;
+    }
+  });
+
   $('btnCommentAll').addEventListener('click', async () => {
     if (!lastAuditIssues.length) return;
     $('btnCommentAll').disabled = true;
@@ -353,7 +373,7 @@
         const detail = it.message || it.detail || it.suggestion || '';
         return {
           quote: it.quote || '',
-          comment: '[' + (it.category || '体检') + '] ' + detail + (it.suggestion ? ' | 建议: ' + it.suggestion : ''),
+          comment: '[' + (it.category || '审校') + '] ' + detail + (it.suggestion ? ' | 建议: ' + it.suggestion : ''),
         };
       });
       const r = await api('/office/comments', 'POST', { comments: payload });
@@ -365,92 +385,19 @@
     }
   });
 
-  // Agent
+  // Agent with 11 full COM tools
   const AGENT_TOOLS = [
-    {
-      type: 'function',
-      function: {
-        name: 'get_office_status',
-        description: '获取当前活动 Office 文档状态、文件名、保护状态与选区文字',
-        parameters: { type: 'object', properties: {} },
-      },
-    },
-    {
-      type: 'function',
-      function: {
-        name: 'run_deterministic_audit',
-        description: '对当前活动 Word 文档执行 0ms 本地确定性体检（金额合计、大小写、占位符、重复词等）',
-        parameters: { type: 'object', properties: {} },
-      },
-    },
-    {
-      type: 'function',
-      function: {
-        name: 'replace_selection',
-        description: '将当前 Word/Excel/PPT 选区替换为指定文字，支持 Word 修订模式 (Track Changes)',
-        parameters: {
-          type: 'object',
-          properties: {
-            text: { type: 'string', description: '替换后的文本' },
-            trackChanges: { type: 'boolean', description: '是否启用修订模式，默认 true' },
-          },
-          required: ['text'],
-        },
-      },
-    },
-    {
-      type: 'function',
-      function: {
-        name: 'add_comments',
-        description: '向当前 Word 文档批量插入定位批注',
-        parameters: {
-          type: 'object',
-          properties: {
-            comments: {
-              type: 'array',
-              items: {
-                type: 'object',
-                properties: {
-                  quote: { type: 'string', description: '原文定位片段' },
-                  comment: { type: 'string', description: '批注内容' },
-                },
-                required: ['comment'],
-              },
-            },
-          },
-          required: ['comments'],
-        },
-      },
-    },
-    {
-      type: 'function',
-      function: {
-        name: 'read_table',
-        description: '读取当前 Word 文档指定编号（从 1 开始）的表格内容',
-        parameters: {
-          type: 'object',
-          properties: {
-            tableIndex: { type: 'integer', description: '表格索引，从 1 开始' },
-          },
-          required: ['tableIndex'],
-        },
-      },
-    },
-    {
-      type: 'function',
-      function: {
-        name: 'excel_set_formula',
-        description: '向当前 Excel 工作表指定单元格写入公式或值',
-        parameters: {
-          type: 'object',
-          properties: {
-            cell: { type: 'string', description: '单元格地址如 E10' },
-            formula: { type: 'string', description: '公式或值如 =SUM(E2:E9)' },
-          },
-          required: ['cell', 'formula'],
-        },
-      },
-    },
+    { type: 'function', function: { name: 'get_office_status', description: '获取当前活动 Office/WPS 文档状态、文件名、保护状态与选区文字', parameters: { type: 'object', properties: {} } } },
+    { type: 'function', function: { name: 'run_deterministic_audit', description: '对当前活动 Word 文档执行 0ms 本地确定性体检（金额合计、大小写金额、甲乙方一致性、表格合计、占位符）', parameters: { type: 'object', properties: {} } } },
+    { type: 'function', function: { name: 'read_paragraphs', description: '分页或按关键词读取当前 Word 文档段落', parameters: { type: 'object', properties: { start: { type: 'integer' }, limit: { type: 'integer' }, keyword: { type: 'string' } } } } },
+    { type: 'function', function: { name: 'replace_selection', description: '替换当前 Word/Excel/PPT 选区文字，支持 Word 修订模式', parameters: { type: 'object', properties: { text: { type: 'string' }, trackChanges: { type: 'boolean' } }, required: ['text'] } } },
+    { type: 'function', function: { name: 'add_comments', description: '向当前 Word 文档批量插入定位批注', parameters: { type: 'object', properties: { comments: { type: 'array', items: { type: 'object', properties: { quote: { type: 'string' }, comment: { type: 'string' } }, required: ['comment'] } } }, required: ['comments'] } } },
+    { type: 'function', function: { name: 'read_table', description: '读取当前 Word 文档指定编号（从 1 开始）的表格', parameters: { type: 'object', properties: { tableIndex: { type: 'integer' } }, required: ['tableIndex'] } } },
+    { type: 'function', function: { name: 'insert_table', description: '在当前 Word 光标处插入二维数组表格', parameters: { type: 'object', properties: { rows: { type: 'array', items: { type: 'array', items: { type: 'string' } } } }, required: ['rows'] } } },
+    { type: 'function', function: { name: 'excel_read_selection', description: '读取当前 Excel 活动工作表的选中单元格二维数据', parameters: { type: 'object', properties: {} } } },
+    { type: 'function', function: { name: 'excel_set_formula', description: '向当前 Excel 指定单元格写入公式或值', parameters: { type: 'object', properties: { cell: { type: 'string' }, formula: { type: 'string' } }, required: ['cell', 'formula'] } } },
+    { type: 'function', function: { name: 'ppt_read_slide', description: '读取当前 PowerPoint 幻灯片的全部文本和演讲稿备注', parameters: { type: 'object', properties: {} } } },
+    { type: 'function', function: { name: 'ppt_set_notes', description: '向当前 PowerPoint 幻灯片写入演讲稿备注', parameters: { type: 'object', properties: { notes: { type: 'string' } }, required: ['notes'] } } },
   ];
 
   function appendChat(role, text) {
@@ -464,24 +411,15 @@
   async function execAgentTool(name, args) {
     if (name === 'get_office_status') return await api('/office/status');
     if (name === 'run_deterministic_audit') return await api('/office/audit', 'POST', {});
-    if (name === 'replace_selection') {
-      return await api('/office/replace', 'POST', {
-        text: args.text || '',
-        trackChanges: args.trackChanges !== false,
-      });
-    }
-    if (name === 'add_comments') {
-      return await api('/office/comments', 'POST', { comments: args.comments || [] });
-    }
-    if (name === 'read_table') {
-      return await api('/office/table', 'POST', { tableIndex: args.tableIndex || 1 });
-    }
-    if (name === 'excel_set_formula') {
-      return await api('/office/excel/formula', 'POST', {
-        cell: args.cell || '',
-        formula: args.formula || '',
-      });
-    }
+    if (name === 'read_paragraphs') return await api('/office/paragraphs', 'POST', args || {});
+    if (name === 'replace_selection') return await api('/office/replace', 'POST', { text: args.text || '', trackChanges: args.trackChanges !== false });
+    if (name === 'add_comments') return await api('/office/comments', 'POST', { comments: args.comments || [] });
+    if (name === 'read_table') return await api('/office/table', 'POST', { tableIndex: args.tableIndex || 1 });
+    if (name === 'insert_table') return await api('/office/insert-table', 'POST', { rows: args.rows || [] });
+    if (name === 'excel_read_selection') return await api('/office/excel/read', 'POST', {});
+    if (name === 'excel_set_formula') return await api('/office/excel/formula', 'POST', { cell: args.cell || '', formula: args.formula || '' });
+    if (name === 'ppt_read_slide') return await api('/office/ppt/slide');
+    if (name === 'ppt_set_notes') return await api('/office/ppt/notes', 'POST', { notes: args.notes || '' });
     return { error: 'unknown tool: ' + name };
   }
 
@@ -492,14 +430,13 @@
     $('btnAgentSend').disabled = true;
     appendChat('user', q);
     agentHistory.push({ role: 'user', content: q });
-
     try {
       for (let step = 0; step < 6; step++) {
         const res = await api('/agent/turn', 'POST', {
           messages: agentHistory,
           tools: AGENT_TOOLS,
           host: lastStatus.host || 'word',
-          context: lastStatus.docName || lastStatus.document || '',
+          context: lastStatus.docName || '',
         });
         const msg = res.message || {};
         const calls = msg.tool_calls || [];
@@ -509,19 +446,10 @@
             const fnName = tc.function && tc.function.name;
             let fnArgs = {};
             try { fnArgs = JSON.parse((tc.function && tc.function.arguments) || '{}'); } catch (_) {}
-            appendChat('tool', '调用 ' + fnName + '(' + JSON.stringify(fnArgs).slice(0, 120) + ')');
+            appendChat('tool', '调用 ' + fnName + '(' + JSON.stringify(fnArgs).slice(0, 110) + ')');
             let toolRes;
-            try {
-              toolRes = await execAgentTool(fnName, fnArgs);
-            } catch (e) {
-              toolRes = { error: e.message };
-            }
-            agentHistory.push({
-              role: 'tool',
-              tool_call_id: tc.id,
-              name: fnName,
-              content: JSON.stringify(toolRes),
-            });
+            try { toolRes = await execAgentTool(fnName, fnArgs); } catch (e) { toolRes = { error: e.message }; }
+            agentHistory.push({ role: 'tool', tool_call_id: tc.id, name: fnName, content: JSON.stringify(toolRes) });
           }
           continue;
         }
@@ -538,9 +466,7 @@
   }
 
   $('btnAgentSend').addEventListener('click', () => sendAgent());
-  $('agentInput').addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') sendAgent();
-  });
+  $('agentInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') sendAgent(); });
   document.querySelectorAll('.agent-quick').forEach((btn) => {
     btn.addEventListener('click', () => sendAgent(btn.dataset.q));
   });
@@ -552,21 +478,14 @@
       const res = await api('/ocrclip', 'POST', {});
       $('ocrOut').value = res.text || '';
       toast('OCR 完成');
-    } catch (e) {
-      toast('OCR 失败: ' + e.message);
-    } finally {
-      $('btnOcr').disabled = false;
-    }
+    } catch (e) { toast('OCR 失败: ' + e.message); }
+    finally { $('btnOcr').disabled = false; }
   });
   $('btnOcrInsert').addEventListener('click', async () => {
     const t = $('ocrOut').value.trim();
     if (!t) return;
-    try {
-      await api('/office/replace', 'POST', { text: t, trackChanges: false });
-      toast('已写入当前选区');
-    } catch (e) {
-      toast('写入失败: ' + e.message);
-    }
+    try { await api('/office/replace', 'POST', { text: t, trackChanges: false }); toast('已写入当前选区'); }
+    catch (e) { toast('写入失败: ' + e.message); }
   });
   $('btnOcrCopy').addEventListener('click', async () => {
     if (!$('ocrOut').value) return;
@@ -574,16 +493,37 @@
     toast('已复制');
   });
 
+  $('btnXlRead').addEventListener('click', async () => {
+    try {
+      const res = await api('/office/excel/read', 'POST', {});
+      $('xlOut').textContent = '[' + (res.sheet || '') + ' ' + (res.address || '') + ']\n' +
+        (res.rows || []).map((r) => r.join(' | ')).join('\n');
+    } catch (e) { $('xlOut').textContent = '读取失败: ' + e.message; }
+  });
   $('btnXlWrite').addEventListener('click', async () => {
     const cell = $('xlCell').value.trim();
     const formula = $('xlFormula').value.trim();
     if (!cell || !formula) return;
     try {
-      await api('/office/excel/formula', 'POST', { cell, formula });
-      toast('已写入 ' + cell);
-    } catch (e) {
-      toast('写入失败: ' + e.message);
-    }
+      const r = await api('/office/excel/formula', 'POST', { cell, formula });
+      toast('已写入 ' + cell + (r.result ? (' = ' + r.result) : ''));
+    } catch (e) { toast('写入失败: ' + e.message); }
+  });
+
+  $('btnPptRead').addEventListener('click', async () => {
+    try {
+      const r = await api('/office/ppt/slide');
+      $('pptNotes').value = r.notes || (r.texts || []).join('\n');
+      toast('已读取第 ' + (r.slideIndex || 1) + ' 页');
+    } catch (e) { toast('读取失败: ' + e.message); }
+  });
+  $('btnPptWriteNotes').addEventListener('click', async () => {
+    const notes = $('pptNotes').value.trim();
+    if (!notes) return;
+    try {
+      const r = await api('/office/ppt/notes', 'POST', { notes });
+      toast('已写入第 ' + (r.slideIndex || 1) + ' 页备注');
+    } catch (e) { toast('写入失败: ' + e.message); }
   });
 
   $('btnReadTbl').addEventListener('click', async () => {
@@ -591,20 +531,57 @@
     try {
       const res = await api('/office/table', 'POST', { tableIndex: idx });
       $('tblOut').textContent = (res.rows || []).map((r) => r.join(' | ')).join('\n') || '(空表)';
-    } catch (e) {
-      $('tblOut').textContent = '读取失败: ' + e.message;
-    }
+    } catch (e) { $('tblOut').textContent = '读取失败: ' + e.message; }
   });
 
-  $('btnPin').addEventListener('click', async () => {
+  // Settings
+  async function loadSettings() {
     try {
-      const res = await api('/office/pin', 'POST', { pinned: !isPinned });
-      isPinned = !!res.pinned;
-      renderPinBtn();
-      toast(isPinned ? '已置顶在最顶端' : '已取消置顶');
+      const [asRes, cfg] = await Promise.all([api('/autostart'), api('/config')]);
+      autoStartEnabled = !!asRes.enabled;
+      $('btnAutoStart').textContent = autoStartEnabled ? '已开启 (点击关闭)' : '未开启 (点击开启)';
+      $('btnAutoStart').classList.toggle('ok', autoStartEnabled);
+      loadedConfig = cfg;
+      const o = cfg.openai || {};
+      $('cfgBaseUrl').value = o.baseUrl || '';
+      $('cfgModel').value = o.model || '';
+      $('cfgVision').value = o.visionModel || '';
+      $('cfgKey').value = o.apiKey || '';
     } catch (e) {
-      toast('置顶切换失败: ' + e.message);
+      $('cfgStatus').textContent = '加载失败: ' + e.message;
     }
+  }
+
+  $('btnAutoStart').addEventListener('click', async () => {
+    try {
+      const r = await api('/autostart', 'POST', { enabled: !autoStartEnabled });
+      autoStartEnabled = !!r.enabled;
+      $('btnAutoStart').textContent = autoStartEnabled ? '已开启 (点击关闭)' : '未开启 (点击开启)';
+      $('btnAutoStart').classList.toggle('ok', autoStartEnabled);
+      toast(autoStartEnabled ? '已开启开机自启' : '已关闭开机自启');
+    } catch (e) { toast('切换失败: ' + e.message); }
+  });
+
+  $('btnSaveCfg').addEventListener('click', async () => {
+    if (!loadedConfig) return;
+    loadedConfig.openai = loadedConfig.openai || {};
+    loadedConfig.openai.baseUrl = $('cfgBaseUrl').value.trim();
+    loadedConfig.openai.model = $('cfgModel').value.trim();
+    loadedConfig.openai.visionModel = $('cfgVision').value.trim();
+    loadedConfig.openai.apiKey = $('cfgKey').value.trim();
+    try {
+      await api('/config', 'POST', loadedConfig);
+      $('cfgStatus').textContent = '配置已保存并热生效';
+      toast('配置已保存');
+    } catch (e) { $('cfgStatus').textContent = '保存失败: ' + e.message; }
+  });
+
+  $('btnTestCfg').addEventListener('click', async () => {
+    $('cfgStatus').textContent = '测试连接中...';
+    try {
+      const r = await api('/test-ai', 'POST', {});
+      $('cfgStatus').textContent = '连接正常 · ' + (r.model || '') + ' (' + (r.elapsedMs || 0) + 'ms)';
+    } catch (e) { $('cfgStatus').textContent = '连接失败: ' + e.message; }
   });
 
   syncPinState();

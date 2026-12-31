@@ -4,14 +4,23 @@ use serde_json::{json, Value};
 mod imp {
     use super::*;
     use crate::audit::{run_deterministic_audit, AuditReq};
-    use windows::core::{BSTR, GUID, Interface, PCWSTR, VARIANT};
+    use std::sync::atomic::{AtomicU8, Ordering};
+    use windows::core::{BSTR, GUID, Interface, PCWSTR, PWSTR, VARIANT};
+    use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Com::{
         CLSIDFromProgID, CoInitializeEx, CoUninitialize, IDispatch, COINIT_APARTMENTTHREADED,
         DISPATCH_FLAGS, DISPATCH_METHOD, DISPATCH_PROPERTYGET, DISPATCH_PROPERTYPUT, DISPPARAMS,
     };
     use windows::Win32::System::Ole::{GetActiveObject, DISPID_PROPERTYPUT};
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
     const LOCALE_USER: u32 = 0x0400;
+    // 0 = auto/none, 1 = word, 2 = excel, 3 = powerpoint
+    static LAST_HOST: AtomicU8 = AtomicU8::new(0);
 
     struct ComScope;
     impl ComScope {
@@ -34,56 +43,129 @@ mod imp {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    fn get_active_dispatch(prog_id: &str) -> Option<IDispatch> {
+    fn foreground_host_hint() -> u8 {
         unsafe {
-            let w = to_wide(prog_id);
-            let clsid = CLSIDFromProgID(PCWSTR(w.as_ptr())).ok()?;
+            let hwnd = GetForegroundWindow();
+            if hwnd.0.is_null() {
+                return LAST_HOST.load(Ordering::SeqCst);
+            }
+            let mut pid: u32 = 0;
+            let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid == 0 {
+                return LAST_HOST.load(Ordering::SeqCst);
+            }
+            if let Ok(proc_h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+                let mut buf = [0u16; 512];
+                let mut len = buf.len() as u32;
+                let ok = QueryFullProcessImageNameW(
+                    proc_h,
+                    PROCESS_NAME_WIN32,
+                    PWSTR(buf.as_mut_ptr()),
+                    &mut len,
+                )
+                .is_ok();
+                let _ = CloseHandle(proc_h);
+                if ok && len > 0 {
+                    let path = String::from_utf16_lossy(&buf[..len as usize]).to_ascii_lowercase();
+                    let exe = path.rsplit('\\').next().unwrap_or("");
+                    let detected = match exe {
+                        "winword.exe" | "wps.exe" => 1,
+                        "excel.exe" | "et.exe" => 2,
+                        "powerpnt.exe" | "wpp.exe" => 3,
+                        _ => 0,
+                    };
+                    if detected != 0 {
+                        LAST_HOST.store(detected, Ordering::SeqCst);
+                        return detected;
+                    }
+                }
+            }
+        }
+        LAST_HOST.load(Ordering::SeqCst)
+    }
+
+    fn get_active_dispatch(prog_id: &str) -> Option<IDispatch> {
+        let wide = to_wide(prog_id);
+        unsafe {
+            let clsid = CLSIDFromProgID(PCWSTR(wide.as_ptr())).ok()?;
             let mut unk = None;
             GetActiveObject(&clsid, None, &mut unk).ok()?;
-            unk?.cast::<IDispatch>().ok()
+            let unk = unk?;
+            unk.cast::<IDispatch>().ok()
         }
     }
 
+    fn get_word_app() -> Option<IDispatch> {
+        get_active_dispatch("Word.Application").or_else(|| get_active_dispatch("KWPS.Application"))
+    }
+
+    fn get_excel_app() -> Option<IDispatch> {
+        get_active_dispatch("Excel.Application").or_else(|| get_active_dispatch("KET.Application"))
+    }
+
+    fn get_ppt_app() -> Option<IDispatch> {
+        get_active_dispatch("PowerPoint.Application")
+            .or_else(|| get_active_dispatch("KWPP.Application"))
+    }
+
     fn get_dispid(disp: &IDispatch, name: &str) -> Result<i32, String> {
+        let wide = to_wide(name);
+        let ptr = PCWSTR(wide.as_ptr());
+        let mut dispid: i32 = 0;
         unsafe {
-            let w = to_wide(name);
-            let mut ptr = PCWSTR(w.as_ptr());
-            let mut id = 0i32;
-            disp.GetIDsOfNames(&GUID::zeroed(), &mut ptr, 1, LOCALE_USER, &mut id)
-                .map_err(|e| format!("COM 成员 {} 不存在: {}", name, e))?;
-            Ok(id)
+            disp.GetIDsOfNames(&GUID::zeroed(), &ptr, 1, LOCALE_USER, &mut dispid)
+                .map_err(|e| format!("COM 找不到成员 {}: {}", name, e))?;
         }
+        Ok(dispid)
     }
 
     fn invoke(
         disp: &IDispatch,
         name: &str,
         flags: DISPATCH_FLAGS,
-        mut args_ltr: Vec<VARIANT>,
+        mut args_fwd: Vec<VARIANT>,
     ) -> Result<VARIANT, String> {
-        let id = get_dispid(disp, name)?;
-        args_ltr.reverse(); // COM DISPPARAMS expects right-to-left order
-        let mut dp = DISPPARAMS {
-            rgvarg: if args_ltr.is_empty() {
+        let dispid = get_dispid(disp, name)?;
+        args_fwd.reverse();
+        let mut named_put = [DISPID_PROPERTYPUT];
+        let params = DISPPARAMS {
+            rgvarg: if args_fwd.is_empty() {
                 std::ptr::null_mut()
             } else {
-                args_ltr.as_mut_ptr()
+                args_fwd.as_mut_ptr()
             },
-            rgdispidNamedArgs: std::ptr::null_mut(),
-            cArgs: args_ltr.len() as u32,
-            cNamedArgs: 0,
+            rgdispidNamedArgs: if flags == DISPATCH_PROPERTYPUT {
+                named_put.as_mut_ptr()
+            } else {
+                std::ptr::null_mut()
+            },
+            cArgs: args_fwd.len() as u32,
+            cNamedArgs: if flags == DISPATCH_PROPERTYPUT { 1 } else { 0 },
         };
-        let mut named_put = DISPID_PROPERTYPUT;
-        if flags.0 & DISPATCH_PROPERTYPUT.0 != 0 {
-            dp.rgdispidNamedArgs = &mut named_put;
-            dp.cNamedArgs = 1;
-        }
-        let mut res = VARIANT::default();
+        let mut result = VARIANT::default();
+        let mut excep = Default::default();
+        let mut arg_err: u32 = 0;
         unsafe {
-            disp.Invoke(id, &GUID::zeroed(), LOCALE_USER, flags, &dp, Some(&mut res), None, None)
-                .map_err(|e| format!("COM 调用 {} 失败: {}", name, e))?;
+            disp.Invoke(
+                dispid,
+                &GUID::zeroed(),
+                LOCALE_USER,
+                flags,
+                &params,
+                Some(&mut result),
+                Some(&mut excep),
+                Some(&mut arg_err),
+            )
+            .map_err(|e| {
+                let desc = excep.bstrDescription.to_string();
+                if !desc.is_empty() {
+                    format!("COM 调用 {} 失败: {} ({})", name, desc, e)
+                } else {
+                    format!("COM 调用 {} 失败: {}", name, e)
+                }
+            })?;
         }
-        Ok(res)
+        Ok(result)
     }
 
     fn get_prop(disp: &IDispatch, name: &str) -> Result<VARIANT, String> {
@@ -92,7 +174,7 @@ mod imp {
 
     fn get_prop_obj(disp: &IDispatch, name: &str) -> Result<IDispatch, String> {
         let v = get_prop(disp, name)?;
-        IDispatch::try_from(&v).map_err(|_| format!("{} 不是 COM 对象", name))
+        IDispatch::try_from(&v).map_err(|e| format!("属性 {} 不是 COM 对象: {}", name, e))
     }
 
     fn put_prop(disp: &IDispatch, name: &str, val: VARIANT) -> Result<(), String> {
@@ -106,12 +188,18 @@ mod imp {
 
     fn call_method_obj(disp: &IDispatch, name: &str, args: Vec<VARIANT>) -> Result<IDispatch, String> {
         let v = call_method(disp, name, args)?;
-        IDispatch::try_from(&v).map_err(|_| format!("{} 未返回 COM 对象", name))
+        IDispatch::try_from(&v).map_err(|e| format!("方法 {} 未返回 COM 对象: {}", name, e))
     }
 
     fn var_to_string(v: &VARIANT) -> String {
         if let Ok(b) = BSTR::try_from(v) {
             return b.to_string();
+        }
+        if let Ok(n) = i32::try_from(v) {
+            return n.to_string();
+        }
+        if let Ok(f) = f64::try_from(v) {
+            return f.to_string();
         }
         String::new()
     }
@@ -125,8 +213,8 @@ mod imp {
     }
 
     fn clean_word_text(raw: &str) -> String {
-        raw.replace('\u{0007}', "")
-            .replace("\r\n", "\n")
+        raw.replace("\r\x07", "")
+            .replace('\x07', "")
             .replace('\r', "\n")
             .trim()
             .to_string()
@@ -135,99 +223,151 @@ mod imp {
     fn protection_info(code: i32) -> (&'static str, bool, &'static str) {
         match code {
             -1 => ("none", true, ""),
-            0 => ("revisions_only", true, "文档仅允许修订模式"),
-            1 => ("comments_only", false, "文档处于仅允许批注保护状态，不可直接改写正文"),
-            2 => ("forms_only", false, "文档处于窗体受限编辑状态，仅可编辑开放区域"),
-            3 => ("read_only", false, "文档处于编辑受限（只读）状态，仅黄色可编辑区域允许修改"),
-            _ => ("unknown", false, "文档存在写保护"),
+            0 => ("revisions", true, "仅允许修订模式修改"),
+            1 => ("comments", false, "文档处于「仅允许批注」受限状态，请改用审阅批注"),
+            2 => ("forms", false, "文档处于「仅允许填写窗体」受限状态"),
+            3 => ("readonly", false, "文档处于「只读/受限区域」保护状态，请定位至可编辑黄色高亮区"),
+            _ => ("unknown", true, ""),
         }
     }
 
-    pub fn office_status() -> Value {
-        let _com = ComScope::enter();
-        if let Some(word) = get_active_dispatch("Word.Application") {
-            if let Ok(doc) = get_prop_obj(&word, "ActiveDocument") {
-                let name = get_prop(&doc, "Name").map(|v| var_to_string(&v)).unwrap_or_default();
-                let prot = get_prop(&doc, "ProtectionType").map(|v| var_to_i32(&v)).unwrap_or(-1);
-                let (mode, writable, reason) = protection_info(prot);
-                let p_count = get_prop_obj(&doc, "Paragraphs")
-                    .and_then(|p| get_prop(&p, "Count"))
-                    .map(|v| var_to_i32(&v))
-                    .unwrap_or(0);
-                let t_count = get_prop_obj(&doc, "Tables")
-                    .and_then(|t| get_prop(&t, "Count"))
-                    .map(|v| var_to_i32(&v))
-                    .unwrap_or(0);
-                let mut sel_text = String::new();
-                if let Ok(sel) = get_prop_obj(&word, "Selection") {
-                    if let Ok(v) = get_prop(&sel, "Text") {
-                        sel_text = clean_word_text(&var_to_string(&v));
-                    }
-                    if sel_text.is_empty() {
-                        if let Ok(ps) = get_prop_obj(&sel, "Paragraphs") {
-                            if let Ok(p1) = call_method_obj(&ps, "Item", vec![VARIANT::from(1i32)]) {
-                                if let Ok(rng) = get_prop_obj(&p1, "Range") {
-                                    if let Ok(v) = get_prop(&rng, "Text") {
-                                        sel_text = clean_word_text(&var_to_string(&v));
-                                    }
-                                }
+    fn probe_word() -> Option<Value> {
+        let word = get_word_app()?;
+        let doc = get_prop_obj(&word, "ActiveDocument").ok()?;
+        let name = get_prop(&doc, "Name").map(|v| var_to_string(&v)).unwrap_or_default();
+        let prot = get_prop(&doc, "ProtectionType").map(|v| var_to_i32(&v)).unwrap_or(-1);
+        let (mode, writable, reason) = protection_info(prot);
+        let p_count = get_prop_obj(&doc, "Paragraphs")
+            .and_then(|p| get_prop(&p, "Count"))
+            .map(|v| var_to_i32(&v))
+            .unwrap_or(0);
+        let t_count = get_prop_obj(&doc, "Tables")
+            .and_then(|t| get_prop(&t, "Count"))
+            .map(|v| var_to_i32(&v))
+            .unwrap_or(0);
+        let mut sel_text = String::new();
+        if let Ok(sel) = get_prop_obj(&word, "Selection") {
+            if let Ok(v) = get_prop(&sel, "Text") {
+                sel_text = clean_word_text(&var_to_string(&v));
+            }
+            if sel_text.is_empty() {
+                if let Ok(ps) = get_prop_obj(&sel, "Paragraphs") {
+                    if let Ok(p1) = call_method_obj(&ps, "Item", vec![VARIANT::from(1i32)]) {
+                        if let Ok(rng) = get_prop_obj(&p1, "Range") {
+                            if let Ok(v) = get_prop(&rng, "Text") {
+                                sel_text = clean_word_text(&var_to_string(&v));
                             }
                         }
                     }
                 }
-                return json!({
-                    "active": true,
-                    "host": "word",
-                    "docName": name,
-                    "protectionType": prot,
-                    "protectionMode": mode,
-                    "writable": writable,
-                    "protectionReason": reason,
-                    "paragraphs": p_count,
-                    "tables": t_count,
-                    "selectionText": sel_text,
-                    "selectionLen": sel_text.chars().count()
-                });
             }
         }
+        LAST_HOST.store(1, Ordering::SeqCst);
+        Some(json!({
+            "active": true,
+            "host": "word",
+            "docName": name,
+            "protectionType": prot,
+            "protectionMode": mode,
+            "writable": writable,
+            "protectionReason": reason,
+            "paragraphs": p_count,
+            "tables": t_count,
+            "selectionText": sel_text,
+            "selectionLen": sel_text.chars().count()
+        }))
+    }
 
-        if let Some(excel) = get_active_dispatch("Excel.Application") {
-            if let Ok(wb) = get_prop_obj(&excel, "ActiveWorkbook") {
-                let name = get_prop(&wb, "Name").map(|v| var_to_string(&v)).unwrap_or_default();
-                let mut addr = String::new();
-                let mut sel_text = String::new();
-                if let Ok(sel) = get_prop_obj(&excel, "Selection") {
-                    addr = get_prop(&sel, "Address").map(|v| var_to_string(&v)).unwrap_or_default();
-                    sel_text = get_prop(&sel, "Text").map(|v| var_to_string(&v)).unwrap_or_default();
+    fn probe_excel() -> Option<Value> {
+        let excel = get_excel_app()?;
+        let wb = get_prop_obj(&excel, "ActiveWorkbook").ok()?;
+        let name = get_prop(&wb, "Name").map(|v| var_to_string(&v)).unwrap_or_default();
+        let sheet_name = get_prop_obj(&excel, "ActiveSheet")
+            .and_then(|s| get_prop(&s, "Name"))
+            .map(|v| var_to_string(&v))
+            .unwrap_or_default();
+        let mut addr = String::new();
+        let mut sel_text = String::new();
+        if let Ok(sel) = get_prop_obj(&excel, "Selection") {
+            addr = get_prop(&sel, "Address").map(|v| var_to_string(&v)).unwrap_or_default();
+            sel_text = get_prop(&sel, "Text").map(|v| var_to_string(&v)).unwrap_or_default();
+            if sel_text.is_empty() {
+                if let Ok(v) = get_prop(&sel, "Value") {
+                    sel_text = var_to_string(&v);
                 }
-                return json!({
-                    "active": true,
-                    "host": "excel",
-                    "docName": name,
-                    "address": addr,
-                    "writable": true,
-                    "selectionText": sel_text.trim(),
-                    "selectionLen": sel_text.trim().chars().count()
-                });
             }
         }
+        LAST_HOST.store(2, Ordering::SeqCst);
+        Some(json!({
+            "active": true,
+            "host": "excel",
+            "docName": name,
+            "sheetName": sheet_name,
+            "address": addr,
+            "writable": true,
+            "selectionText": sel_text.trim(),
+            "selectionLen": sel_text.trim().chars().count()
+        }))
+    }
 
-        if let Some(ppt) = get_active_dispatch("PowerPoint.Application") {
-            if let Ok(pres) = get_prop_obj(&ppt, "ActivePresentation") {
-                let name = get_prop(&pres, "Name").map(|v| var_to_string(&v)).unwrap_or_default();
-                let slides = get_prop_obj(&pres, "Slides")
-                    .and_then(|s| get_prop(&s, "Count"))
-                    .map(|v| var_to_i32(&v))
-                    .unwrap_or(0);
-                return json!({
-                    "active": true,
-                    "host": "powerpoint",
-                    "docName": name,
-                    "slides": slides,
-                    "writable": true,
-                    "selectionText": "",
-                    "selectionLen": 0
-                });
+    fn probe_ppt() -> Option<Value> {
+        let ppt = get_ppt_app()?;
+        let pres = get_prop_obj(&ppt, "ActivePresentation").ok()?;
+        let name = get_prop(&pres, "Name").map(|v| var_to_string(&v)).unwrap_or_default();
+        let slides = get_prop_obj(&pres, "Slides")
+            .and_then(|s| get_prop(&s, "Count"))
+            .map(|v| var_to_i32(&v))
+            .unwrap_or(0);
+        let mut slide_idx = 0;
+        let mut sel_text = String::new();
+        if let Ok(win) = get_prop_obj(&ppt, "ActiveWindow") {
+            if let Ok(view) = get_prop_obj(&win, "View") {
+                if let Ok(slide) = get_prop_obj(&view, "Slide") {
+                    slide_idx = get_prop(&slide, "SlideIndex").map(|v| var_to_i32(&v)).unwrap_or(0);
+                }
+            }
+            if let Ok(sel) = get_prop_obj(&win, "Selection") {
+                if let Ok(tr) = get_prop_obj(&sel, "TextRange") {
+                    if let Ok(v) = get_prop(&tr, "Text") {
+                        sel_text = v_clean_ppt(&var_to_string(&v));
+                    }
+                }
+            }
+        }
+        LAST_HOST.store(3, Ordering::SeqCst);
+        Some(json!({
+            "active": true,
+            "host": "powerpoint",
+            "docName": name,
+            "slides": slides,
+            "slideIndex": slide_idx,
+            "writable": true,
+            "selectionText": sel_text,
+            "selectionLen": sel_text.chars().count()
+        }))
+    }
+
+    fn v_clean_ppt(raw: &str) -> String {
+        raw.replace('\r', "\n").replace('\x0b', "\n").trim().to_string()
+    }
+
+    pub fn office_status() -> Value {
+        let _com = ComScope::enter();
+        let hint = foreground_host_hint();
+        let order: [u8; 3] = match hint {
+            2 => [2, 1, 3],
+            3 => [3, 1, 2],
+            _ => [1, 2, 3],
+        };
+        for h in order {
+            let res = match h {
+                1 => probe_word(),
+                2 => probe_excel(),
+                3 => probe_ppt(),
+                _ => None,
+            };
+            if let Some(v) = res {
+                return v;
             }
         }
 
@@ -243,164 +383,135 @@ mod imp {
 
     pub fn office_replace(text: &str, track_changes: bool) -> Result<Value, String> {
         let _com = ComScope::enter();
-        if let Some(word) = get_active_dispatch("Word.Application") {
-            let doc = get_prop_obj(&word, "ActiveDocument")?;
-            let prot = get_prop(&doc, "ProtectionType").map(|v| var_to_i32(&v)).unwrap_or(-1);
-            let (mode, _, reason) = protection_info(prot);
-            if mode == "comments_only" {
-                return Ok(json!({ "ok": false, "protected": true, "mode": mode, "reason": reason }));
-            }
+        let hint = foreground_host_hint();
+        let order: [u8; 3] = match hint {
+            2 => [2, 1, 3],
+            3 => [3, 1, 2],
+            _ => [1, 2, 3],
+        };
 
-            let undo_rec = get_prop_obj(&word, "UndoRecord").ok();
-            let mut undo_started = false;
-            if let Some(ref ur) = undo_rec {
-                if call_method(ur, "StartCustomRecord", vec![VARIANT::from(BSTR::from("WPS AI Kit: 修订替换"))]).is_ok() {
-                    undo_started = true;
-                }
-            }
-
-            let mut prev_track = false;
-            let mut changed_track = false;
-            if track_changes && mode != "revisions_only" {
-                if let Ok(v) = get_prop(&doc, "TrackRevisions") {
-                    prev_track = var_to_bool(&v);
-                    if put_prop(&doc, "TrackRevisions", VARIANT::from(true)).is_ok() {
-                        changed_track = true;
+        for h in order {
+            if h == 1 {
+                if let Some(word) = get_word_app() {
+                    if let Ok(doc) = get_prop_obj(&word, "ActiveDocument") {
+                        let prot = get_prop(&doc, "ProtectionType").map(|v| var_to_i32(&v)).unwrap_or(-1);
+                        let (_mode, writable, reason) = protection_info(prot);
+                        if !writable {
+                            return Err(reason.to_string());
+                        }
+                        let sel = get_prop_obj(&word, "Selection")?;
+                        let undo = get_prop_obj(&word, "UndoRecord").ok();
+                        if let Some(ref u) = undo {
+                            let _ = call_method(u, "StartCustomRecord", vec![VARIANT::from(BSTR::from("WPS AI Kit 修订"))]);
+                        }
+                        let prev_track = get_prop(&doc, "TrackRevisions").map(|v| var_to_bool(&v)).unwrap_or(false);
+                        let need_track = track_changes && prot != 0;
+                        if need_track && !prev_track {
+                            let _ = put_prop(&doc, "TrackRevisions", VARIANT::from(true));
+                        }
+                        let put_res = put_prop(&sel, "Text", VARIANT::from(BSTR::from(text)));
+                        if need_track && !prev_track {
+                            let _ = put_prop(&doc, "TrackRevisions", VARIANT::from(false));
+                        }
+                        if let Some(ref u) = undo {
+                            let _ = call_method(u, "EndCustomRecord", Vec::new());
+                        }
+                        put_res?;
+                        return Ok(json!({
+                            "ok": true,
+                            "host": "word",
+                            "tracked": track_changes || prot == 0
+                        }));
                     }
                 }
-            }
-
-            let write_res = (|| -> Result<(), String> {
-                let sel = get_prop_obj(&word, "Selection")?;
-                let sel_raw = get_prop(&sel, "Text").map(|v| clean_word_text(&var_to_string(&v))).unwrap_or_default();
-                if !sel_raw.is_empty() {
-                    put_prop(&sel, "Text", VARIANT::from(BSTR::from(text)))
-                } else {
-                    let ps = get_prop_obj(&sel, "Paragraphs")?;
-                    let p1 = call_method_obj(&ps, "Item", vec![VARIANT::from(1i32)])?;
-                    let rng = get_prop_obj(&p1, "Range")?;
-                    put_prop(&rng, "Text", VARIANT::from(BSTR::from(format!("{}\r", text))))
+            } else if h == 2 {
+                if let Some(excel) = get_excel_app() {
+                    if let Ok(sel) = get_prop_obj(&excel, "Selection") {
+                        put_prop(&sel, "Value", VARIANT::from(BSTR::from(text)))?;
+                        return Ok(json!({ "ok": true, "host": "excel" }));
+                    }
                 }
-            })();
-
-            if changed_track {
-                let _ = put_prop(&doc, "TrackRevisions", VARIANT::from(prev_track));
-            }
-            if undo_started {
-                if let Some(ref ur) = undo_rec {
-                    let _ = call_method(ur, "EndCustomRecord", Vec::new());
-                }
-            }
-
-            return match write_res {
-                Ok(()) => Ok(json!({ "ok": true, "host": "word", "tracked": track_changes })),
-                Err(e) => {
-                    let is_prot = prot != -1 || e.contains("protect") || e.contains("800A17FD") || e.contains("800A11FD");
-                    Ok(json!({
-                        "ok": false,
-                        "protected": is_prot,
-                        "mode": mode,
-                        "reason": if is_prot && !reason.is_empty() { reason.to_string() } else { e }
-                    }))
-                }
-            };
-        }
-
-        if let Some(excel) = get_active_dispatch("Excel.Application") {
-            let sel = get_prop_obj(&excel, "Selection")?;
-            put_prop(&sel, "Value2", VARIANT::from(BSTR::from(text)))?;
-            return Ok(json!({ "ok": true, "host": "excel" }));
-        }
-
-        Err("未检测到正在运行的 Microsoft Word 或 Excel 活动文档".into())
-    }
-
-    pub fn office_add_comments(items: &[Value]) -> Result<Value, String> {
-        let _com = ComScope::enter();
-        let word = get_active_dispatch("Word.Application")
-            .ok_or_else(|| "未检测到正在运行的 Microsoft Word".to_string())?;
-        let doc = get_prop_obj(&word, "ActiveDocument")?;
-        let comments = get_prop_obj(&doc, "Comments")?;
-        let sel = get_prop_obj(&word, "Selection")?;
-        let prot = get_prop(&doc, "ProtectionType").map(|v| var_to_i32(&v)).unwrap_or(-1);
-        let (_, _, reason) = protection_info(prot);
-
-        let undo_rec = get_prop_obj(&word, "UndoRecord").ok();
-        let mut undo_started = false;
-        if let Some(ref ur) = undo_rec {
-            if call_method(ur, "StartCustomRecord", vec![VARIANT::from(BSTR::from("WPS AI Kit: 批量批注"))]).is_ok() {
-                undo_started = true;
-            }
-        }
-
-        let mut added = 0usize;
-        let mut last_err = String::new();
-        for it in items {
-            let quote = it["quote"].as_str().unwrap_or("").trim();
-            let issue = it["issue"].as_str().or_else(|| it["category"].as_str()).unwrap_or("审阅意见");
-            let sugg = it["suggestion"].as_str().or_else(|| it["detail"].as_str()).unwrap_or("");
-            let note = format!("【{}】\n建议：{}", issue, sugg);
-
-            let mut target_rng = None;
-            if !quote.is_empty() {
-                if let Ok(content) = get_prop_obj(&doc, "Content") {
-                    if let Ok(dup) = get_prop_obj(&content, "Duplicate") {
-                        if let Ok(find) = get_prop_obj(&dup, "Find") {
-                            let _ = call_method(&find, "ClearFormatting", Vec::new());
-                            let short_q: String = quote.chars().take(100).collect();
-                            let _ = put_prop(&find, "Text", VARIANT::from(BSTR::from(short_q)));
-                            if let Ok(found_v) = call_method(&find, "Execute", Vec::new()) {
-                                if var_to_bool(&found_v) {
-                                    target_rng = Some(dup);
-                                }
+            } else if h == 3 {
+                if let Some(ppt) = get_ppt_app() {
+                    if let Ok(win) = get_prop_obj(&ppt, "ActiveWindow") {
+                        if let Ok(sel) = get_prop_obj(&win, "Selection") {
+                            if let Ok(tr) = get_prop_obj(&sel, "TextRange") {
+                                put_prop(&tr, "Text", VARIANT::from(BSTR::from(text)))?;
+                                return Ok(json!({ "ok": true, "host": "powerpoint" }));
                             }
                         }
                     }
                 }
             }
-            let rng = match target_rng {
-                Some(r) => r,
-                None => match get_prop_obj(&sel, "Range") {
-                    Ok(r) => r,
-                    Err(e) => {
-                        last_err = e;
-                        continue;
+        }
+        Err("未检测到活动中的 Microsoft Office / WPS 窗口".to_string())
+    }
+
+    pub fn office_add_comments(items: &[Value]) -> Result<Value, String> {
+        let _com = ComScope::enter();
+        let word = get_word_app().ok_or_else(|| "未检测到正在运行的 Word / WPS".to_string())?;
+        let doc = get_prop_obj(&word, "ActiveDocument")?;
+        let comments = get_prop_obj(&doc, "Comments")?;
+        let undo = get_prop_obj(&word, "UndoRecord").ok();
+        if let Some(ref u) = undo {
+            let _ = call_method(u, "StartCustomRecord", vec![VARIANT::from(BSTR::from("WPS AI Kit 批注"))]);
+        }
+        let mut added = 0usize;
+        for it in items {
+            let quote = it["quote"].as_str().unwrap_or("").trim();
+            let note = it["comment"]
+                .as_str()
+                .or_else(|| it["message"].as_str())
+                .unwrap_or("")
+                .trim();
+            if note.is_empty() {
+                continue;
+            }
+            let mut target_range: Option<IDispatch> = None;
+            if !quote.is_empty() {
+                if let Ok(rng) = get_prop_obj(&doc, "Content") {
+                    if let Ok(find) = get_prop_obj(&rng, "Find") {
+                        let _ = call_method(&find, "ClearFormatting", Vec::new());
+                        let q_short: String = quote.chars().take(64).collect();
+                        let _ = put_prop(&find, "Text", VARIANT::from(BSTR::from(q_short.as_str())));
+                        let _ = put_prop(&find, "Forward", VARIANT::from(true));
+                        let _ = put_prop(&find, "Wrap", VARIANT::from(1i32));
+                        if let Ok(v) = call_method(&find, "Execute", Vec::new()) {
+                            if var_to_bool(&v) {
+                                target_range = Some(rng);
+                            }
+                        }
                     }
-                },
-            };
-            match call_method(&comments, "Add", vec![VARIANT::from(rng), VARIANT::from(BSTR::from(note))]) {
-                Ok(_) => added += 1,
-                Err(e) => last_err = e,
+                }
+            }
+            if target_range.is_none() {
+                if let Ok(sel) = get_prop_obj(&word, "Selection") {
+                    target_range = get_prop_obj(&sel, "Range").ok();
+                }
+            }
+            if let Some(rng) = target_range {
+                let rng_var = VARIANT::from(rng);
+                let txt_var = VARIANT::from(BSTR::from(note));
+                if call_method(&comments, "Add", vec![rng_var, txt_var]).is_ok() {
+                    added += 1;
+                }
             }
         }
-
-        if undo_started {
-            if let Some(ref ur) = undo_rec {
-                let _ = call_method(ur, "EndCustomRecord", Vec::new());
-            }
-        }
-
-        if added == 0 && !last_err.is_empty() {
-            return Ok(json!({
-                "ok": false,
-                "added": 0,
-                "protected": prot != -1,
-                "reason": if prot != -1 && !reason.is_empty() { reason.to_string() } else { last_err }
-            }));
+        if let Some(ref u) = undo {
+            let _ = call_method(u, "EndCustomRecord", Vec::new());
         }
         Ok(json!({ "ok": true, "added": added }))
     }
 
     pub fn office_audit_active_word() -> Result<Value, String> {
         let _com = ComScope::enter();
-        let word = get_active_dispatch("Word.Application")
-            .ok_or_else(|| "未检测到正在运行的 Microsoft Word".to_string())?;
+        let word = get_word_app().ok_or_else(|| "未检测到正在运行的 Word / WPS".to_string())?;
         let doc = get_prop_obj(&word, "ActiveDocument")?;
         let title = get_prop(&doc, "Name").map(|v| var_to_string(&v)).unwrap_or_default();
 
         let mut paragraphs = Vec::new();
         if let Ok(ps) = get_prop_obj(&doc, "Paragraphs") {
-            let count = get_prop(&ps, "Count").map(|v| var_to_i32(&v)).unwrap_or(0).min(600);
+            let count = get_prop(&ps, "Count").map(|v| var_to_i32(&v)).unwrap_or(0).min(1500);
             for i in 1..=count {
                 if let Ok(p) = call_method_obj(&ps, "Item", vec![VARIANT::from(i)]) {
                     if let Ok(rng) = get_prop_obj(&p, "Range") {
@@ -417,14 +528,14 @@ mod imp {
 
         let mut tables = Vec::new();
         if let Ok(ts) = get_prop_obj(&doc, "Tables") {
-            let t_count = get_prop(&ts, "Count").map(|v| var_to_i32(&v)).unwrap_or(0).min(30);
+            let t_count = get_prop(&ts, "Count").map(|v| var_to_i32(&v)).unwrap_or(0).min(50);
             for ti in 1..=t_count {
                 if let Ok(tbl) = call_method_obj(&ts, "Item", vec![VARIANT::from(ti)]) {
                     let r_max = get_prop_obj(&tbl, "Rows")
                         .and_then(|r| get_prop(&r, "Count"))
                         .map(|v| var_to_i32(&v))
                         .unwrap_or(0)
-                        .min(60);
+                        .min(80);
                     let c_max = get_prop_obj(&tbl, "Columns")
                         .and_then(|c| get_prop(&c, "Count"))
                         .map(|v| var_to_i32(&v))
@@ -455,30 +566,72 @@ mod imp {
         let mut res = run_deterministic_audit(&req);
         res["document"] = json!(title);
         res["docName"] = json!(title);
+        res["paragraphCount"] = json!(paragraphs.len());
         Ok(res)
+    }
+
+    pub fn office_read_paragraphs(start: i32, limit: i32, keyword: &str) -> Result<Value, String> {
+        let _com = ComScope::enter();
+        let word = get_word_app().ok_or_else(|| "未检测到正在运行的 Word / WPS".to_string())?;
+        let doc = get_prop_obj(&word, "ActiveDocument")?;
+        let title = get_prop(&doc, "Name").map(|v| var_to_string(&v)).unwrap_or_default();
+        let ps = get_prop_obj(&doc, "Paragraphs")?;
+        let total = get_prop(&ps, "Count").map(|v| var_to_i32(&v)).unwrap_or(0);
+        let kw = keyword.trim().to_ascii_lowercase();
+        let start_idx = start.max(1);
+        let max_items = limit.clamp(1, 200) as usize;
+        let scan_end = if kw.is_empty() {
+            (start_idx + max_items as i32 - 1).min(total)
+        } else {
+            total.min(1500)
+        };
+        let mut out = Vec::new();
+        for i in start_idx..=scan_end {
+            if out.len() >= max_items {
+                break;
+            }
+            if let Ok(p) = call_method_obj(&ps, "Item", vec![VARIANT::from(i)]) {
+                if let Ok(rng) = get_prop_obj(&p, "Range") {
+                    if let Ok(v) = get_prop(&rng, "Text") {
+                        let txt = clean_word_text(&var_to_string(&v));
+                        if txt.is_empty() {
+                            continue;
+                        }
+                        if kw.is_empty() || txt.to_ascii_lowercase().contains(&kw) {
+                            out.push(json!({ "index": i, "text": txt }));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(json!({
+            "ok": true,
+            "docName": title,
+            "totalParagraphs": total,
+            "paragraphs": out
+        }))
     }
 
     pub fn office_read_table(table_index: i32) -> Result<Value, String> {
         let _com = ComScope::enter();
-        let word = get_active_dispatch("Word.Application")
-            .ok_or_else(|| "未检测到正在运行的 Microsoft Word".to_string())?;
+        let word = get_word_app().ok_or_else(|| "未检测到正在运行的 Word / WPS".to_string())?;
         let doc = get_prop_obj(&word, "ActiveDocument")?;
         let ts = get_prop_obj(&doc, "Tables")?;
-        let total = get_prop(&ts, "Count").map(|v| var_to_i32(&v)).unwrap_or(0);
-        if table_index < 1 || table_index > total {
-            return Err(format!("表格序号超出范围，当前文档共 {} 个表格", total));
+        let count = get_prop(&ts, "Count").map(|v| var_to_i32(&v)).unwrap_or(0);
+        if table_index < 1 || table_index > count {
+            return Err(format!("文档共 {} 个表格，索引 {} 越界", count, table_index));
         }
         let tbl = call_method_obj(&ts, "Item", vec![VARIANT::from(table_index)])?;
         let r_max = get_prop_obj(&tbl, "Rows")
             .and_then(|r| get_prop(&r, "Count"))
             .map(|v| var_to_i32(&v))
             .unwrap_or(0)
-            .min(50);
+            .min(100);
         let c_max = get_prop_obj(&tbl, "Columns")
             .and_then(|c| get_prop(&c, "Count"))
             .map(|v| var_to_i32(&v))
             .unwrap_or(0)
-            .min(16);
+            .min(20);
         let mut rows = Vec::new();
         for r in 1..=r_max {
             let mut row = Vec::new();
@@ -492,22 +645,193 @@ mod imp {
             }
             rows.push(row);
         }
-        Ok(json!({ "ok": true, "tableIndex": table_index, "totalTables": total, "rows": rows }))
+        Ok(json!({
+            "ok": true,
+            "tableIndex": table_index,
+            "totalTables": count,
+            "rows": rows
+        }))
+    }
+
+    pub fn office_insert_table(rows: &[Vec<String>]) -> Result<Value, String> {
+        if rows.is_empty() {
+            return Err("表格行数据为空".to_string());
+        }
+        let num_rows = rows.len().min(60) as i32;
+        let num_cols = rows.iter().map(|r| r.len()).max().unwrap_or(0).clamp(1, 20) as i32;
+        let _com = ComScope::enter();
+        let word = get_word_app().ok_or_else(|| "未检测到正在运行的 Word / WPS".to_string())?;
+        let doc = get_prop_obj(&word, "ActiveDocument")?;
+        let prot = get_prop(&doc, "ProtectionType").map(|v| var_to_i32(&v)).unwrap_or(-1);
+        let (_m, writable, reason) = protection_info(prot);
+        if !writable {
+            return Err(reason.to_string());
+        }
+        let sel = get_prop_obj(&word, "Selection")?;
+        let rng = get_prop_obj(&sel, "Range")?;
+        let tables = get_prop_obj(&doc, "Tables")?;
+        let undo = get_prop_obj(&word, "UndoRecord").ok();
+        if let Some(ref u) = undo {
+            let _ = call_method(u, "StartCustomRecord", vec![VARIANT::from(BSTR::from("WPS AI Kit 插入表格"))]);
+        }
+        let tbl = call_method_obj(
+            &tables,
+            "Add",
+            vec![VARIANT::from(rng), VARIANT::from(num_rows), VARIANT::from(num_cols)],
+        )?;
+        for (ri, r) in rows.iter().take(num_rows as usize).enumerate() {
+            for (ci, val) in r.iter().take(num_cols as usize).enumerate() {
+                if let Ok(cell) = call_method_obj(
+                    &tbl,
+                    "Cell",
+                    vec![VARIANT::from((ri + 1) as i32), VARIANT::from((ci + 1) as i32)],
+                ) {
+                    if let Ok(cr) = get_prop_obj(&cell, "Range") {
+                        let _ = put_prop(&cr, "Text", VARIANT::from(BSTR::from(val.as_str())));
+                    }
+                }
+            }
+        }
+        if let Some(ref u) = undo {
+            let _ = call_method(u, "EndCustomRecord", Vec::new());
+        }
+        Ok(json!({ "ok": true, "rows": num_rows, "cols": num_cols }))
+    }
+
+    pub fn office_excel_read_selection() -> Result<Value, String> {
+        let _com = ComScope::enter();
+        let excel = get_excel_app().ok_or_else(|| "未检测到正在运行的 Excel / ET".to_string())?;
+        let wb = get_prop_obj(&excel, "ActiveWorkbook")?;
+        let wb_name = get_prop(&wb, "Name").map(|v| var_to_string(&v)).unwrap_or_default();
+        let sheet = get_prop_obj(&excel, "ActiveSheet")?;
+        let sheet_name = get_prop(&sheet, "Name").map(|v| var_to_string(&v)).unwrap_or_default();
+        let sel = get_prop_obj(&excel, "Selection")?;
+        let addr = get_prop(&sel, "Address").map(|v| var_to_string(&v)).unwrap_or_default();
+        let r_cnt = get_prop_obj(&sel, "Rows")
+            .and_then(|r| get_prop(&r, "Count"))
+            .map(|v| var_to_i32(&v))
+            .unwrap_or(1)
+            .min(100);
+        let c_cnt = get_prop_obj(&sel, "Columns")
+            .and_then(|c| get_prop(&c, "Count"))
+            .map(|v| var_to_i32(&v))
+            .unwrap_or(1)
+            .min(26);
+        let mut rows = Vec::new();
+        for r in 1..=r_cnt {
+            let mut row = Vec::new();
+            for c in 1..=c_cnt {
+                let txt = call_method_obj(&sel, "Cells", vec![VARIANT::from(r), VARIANT::from(c)])
+                    .and_then(|cell| get_prop(&cell, "Text"))
+                    .map(|v| var_to_string(&v).trim().to_string())
+                    .unwrap_or_default();
+                row.push(txt);
+            }
+            rows.push(row);
+        }
+        Ok(json!({
+            "ok": true,
+            "workbook": wb_name,
+            "sheet": sheet_name,
+            "address": addr,
+            "rows": rows
+        }))
     }
 
     pub fn office_excel_set_formula(cell: &str, formula: &str) -> Result<Value, String> {
         let _com = ComScope::enter();
-        let excel = get_active_dispatch("Excel.Application")
-            .ok_or_else(|| "未检测到正在运行的 Microsoft Excel".to_string())?;
-        let sh = get_prop_obj(&excel, "ActiveSheet")?;
-        let rng = call_method_obj(&sh, "Range", vec![VARIANT::from(BSTR::from(cell))])?;
+        let excel = get_excel_app().ok_or_else(|| "未检测到正在运行的 Excel / ET".to_string())?;
+        let sheet = get_prop_obj(&excel, "ActiveSheet")?;
+        let rng = call_method_obj(&sheet, "Range", vec![VARIANT::from(BSTR::from(cell))])?;
         put_prop(&rng, "Formula", VARIANT::from(BSTR::from(formula)))?;
-        Ok(json!({ "ok": true, "cell": cell, "formula": formula }))
+        let val = get_prop(&rng, "Text").map(|v| var_to_string(&v)).unwrap_or_default();
+        Ok(json!({ "ok": true, "cell": cell, "formula": formula, "result": val }))
+    }
+
+    pub fn office_ppt_read_slide() -> Result<Value, String> {
+        let _com = ComScope::enter();
+        let ppt = get_ppt_app().ok_or_else(|| "未检测到正在运行的 PowerPoint / WPP".to_string())?;
+        let pres = get_prop_obj(&ppt, "ActivePresentation")?;
+        let name = get_prop(&pres, "Name").map(|v| var_to_string(&v)).unwrap_or_default();
+        let total = get_prop_obj(&pres, "Slides")
+            .and_then(|s| get_prop(&s, "Count"))
+            .map(|v| var_to_i32(&v))
+            .unwrap_or(0);
+        let win = get_prop_obj(&ppt, "ActiveWindow")?;
+        let view = get_prop_obj(&win, "View")?;
+        let slide = get_prop_obj(&view, "Slide")?;
+        let idx = get_prop(&slide, "SlideIndex").map(|v| var_to_i32(&v)).unwrap_or(1);
+
+        let mut texts = Vec::new();
+        if let Ok(shapes) = get_prop_obj(&slide, "Shapes") {
+            let s_cnt = get_prop(&shapes, "Count").map(|v| var_to_i32(&v)).unwrap_or(0).min(60);
+            for i in 1..=s_cnt {
+                if let Ok(sh) = call_method_obj(&shapes, "Item", vec![VARIANT::from(i)]) {
+                    if let Ok(tf) = get_prop_obj(&sh, "TextFrame") {
+                        if let Ok(tr) = get_prop_obj(&tf, "TextRange") {
+                            if let Ok(v) = get_prop(&tr, "Text") {
+                                let t = v_clean_ppt(&var_to_string(&v));
+                                if !t.is_empty() {
+                                    texts.push(t);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut notes = String::new();
+        if let Ok(np) = get_prop_obj(&slide, "NotesPage") {
+            if let Ok(shapes) = get_prop_obj(&np, "Shapes") {
+                if let Ok(ph) = get_prop_obj(&shapes, "Placeholders") {
+                    if let Ok(sh2) = call_method_obj(&ph, "Item", vec![VARIANT::from(2i32)]) {
+                        if let Ok(tf) = get_prop_obj(&sh2, "TextFrame") {
+                            if let Ok(tr) = get_prop_obj(&tf, "TextRange") {
+                                if let Ok(v) = get_prop(&tr, "Text") {
+                                    notes = v_clean_ppt(&var_to_string(&v));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(json!({
+            "ok": true,
+            "docName": name,
+            "slideIndex": idx,
+            "totalSlides": total,
+            "texts": texts,
+            "notes": notes
+        }))
+    }
+
+    pub fn office_ppt_set_notes(notes: &str) -> Result<Value, String> {
+        let _com = ComScope::enter();
+        let ppt = get_ppt_app().ok_or_else(|| "未检测到正在运行的 PowerPoint / WPP".to_string())?;
+        let win = get_prop_obj(&ppt, "ActiveWindow")?;
+        let view = get_prop_obj(&win, "View")?;
+        let slide = get_prop_obj(&view, "Slide")?;
+        let idx = get_prop(&slide, "SlideIndex").map(|v| var_to_i32(&v)).unwrap_or(1);
+        let np = get_prop_obj(&slide, "NotesPage")?;
+        let shapes = get_prop_obj(&np, "Shapes")?;
+        let ph = get_prop_obj(&shapes, "Placeholders")?;
+        let sh2 = call_method_obj(&ph, "Item", vec![VARIANT::from(2i32)])?;
+        let tf = get_prop_obj(&sh2, "TextFrame")?;
+        let tr = get_prop_obj(&tf, "TextRange")?;
+        put_prop(&tr, "Text", VARIANT::from(BSTR::from(notes)))?;
+        Ok(json!({ "ok": true, "slideIndex": idx }))
     }
 }
 
 #[cfg(windows)]
-pub use imp::*;
+pub use imp::{
+    office_add_comments, office_audit_active_word, office_excel_read_selection,
+    office_excel_set_formula, office_insert_table, office_ppt_read_slide, office_ppt_set_notes,
+    office_read_paragraphs, office_read_table, office_replace, office_status,
+};
 
 #[cfg(not(windows))]
 pub fn office_status() -> Value { json!({ "active": false, "host": "none" }) }
@@ -518,6 +842,16 @@ pub fn office_add_comments(_items: &[Value]) -> Result<Value, String> { Err("Win
 #[cfg(not(windows))]
 pub fn office_audit_active_word() -> Result<Value, String> { Err("Windows only".into()) }
 #[cfg(not(windows))]
+pub fn office_read_paragraphs(_s: i32, _l: i32, _k: &str) -> Result<Value, String> { Err("Windows only".into()) }
+#[cfg(not(windows))]
 pub fn office_read_table(_idx: i32) -> Result<Value, String> { Err("Windows only".into()) }
 #[cfg(not(windows))]
+pub fn office_insert_table(_rows: &[Vec<String>]) -> Result<Value, String> { Err("Windows only".into()) }
+#[cfg(not(windows))]
+pub fn office_excel_read_selection() -> Result<Value, String> { Err("Windows only".into()) }
+#[cfg(not(windows))]
 pub fn office_excel_set_formula(_cell: &str, _formula: &str) -> Result<Value, String> { Err("Windows only".into()) }
+#[cfg(not(windows))]
+pub fn office_ppt_read_slide() -> Result<Value, String> { Err("Windows only".into()) }
+#[cfg(not(windows))]
+pub fn office_ppt_set_notes(_notes: &str) -> Result<Value, String> { Err("Windows only".into()) }

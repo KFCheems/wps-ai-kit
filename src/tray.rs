@@ -1,14 +1,138 @@
 use std::path::Path;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x08000000;
+
 static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
-static COMPANION_PINNED: AtomicBool = AtomicBool::new(true);
+// 0 = off, 1 = smart (topmost when Office/WPS or Companion is foreground), 2 = always
+static PIN_MODE: AtomicU8 = AtomicU8::new(1);
+
+pub fn get_pin_mode_str() -> &'static str {
+    match PIN_MODE.load(Ordering::SeqCst) {
+        0 => "off",
+        2 => "always",
+        _ => "smart",
+    }
+}
 
 pub fn is_companion_pinned() -> bool {
-    COMPANION_PINNED.load(Ordering::SeqCst)
+    PIN_MODE.load(Ordering::SeqCst) != 0
+}
+
+pub fn is_autostart_enabled() -> bool {
+    #[cfg(windows)]
+    {
+        let out = Command::new("reg")
+            .args([
+                "query",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                "/v",
+                "WpsAiKit",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        return out.map(|o| o.status.success()).unwrap_or(false);
+    }
+    #[cfg(not(windows))]
+    false
+}
+
+pub fn set_autostart(enabled: bool) -> Result<bool, String> {
+    #[cfg(windows)]
+    {
+        if enabled {
+            let exe = std::env::current_exe().map_err(|e| format!("无法获取程序路径: {}", e))?;
+            let val = format!("\"{}\"", exe.display());
+            let st = Command::new("reg")
+                .args([
+                    "add",
+                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                    "/v",
+                    "WpsAiKit",
+                    "/t",
+                    "REG_SZ",
+                    "/d",
+                    &val,
+                    "/f",
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .status()
+                .map_err(|e| format!("写入注册表失败: {}", e))?;
+            if st.success() {
+                Ok(true)
+            } else {
+                Err("reg add 返回失败".into())
+            }
+        } else {
+            let _ = Command::new("reg")
+                .args([
+                    "delete",
+                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                    "/v",
+                    "WpsAiKit",
+                    "/f",
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+            Ok(false)
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = enabled;
+        Err("Windows only".into())
+    }
+}
+
+#[cfg(windows)]
+fn hwnd_exe_name(hwnd: windows::Win32::Foundation::HWND) -> String {
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+
+    unsafe {
+        let mut pid: u32 = 0;
+        let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 {
+            return String::new();
+        }
+        if let Ok(proc_h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            let mut buf = [0u16; 512];
+            let mut len = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(
+                proc_h,
+                PROCESS_NAME_WIN32,
+                PWSTR(buf.as_mut_ptr()),
+                &mut len,
+            )
+            .is_ok();
+            let _ = CloseHandle(proc_h);
+            if ok && len > 0 {
+                let path = String::from_utf16_lossy(&buf[..len as usize]).to_ascii_lowercase();
+                return path.rsplit('\\').next().unwrap_or("").to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+#[cfg(windows)]
+fn is_office_exe(exe: &str) -> bool {
+    matches!(
+        exe,
+        "winword.exe" | "excel.exe" | "powerpnt.exe" | "wps.exe" | "et.exe" | "wpp.exe"
+    )
 }
 
 #[cfg(windows)]
@@ -45,33 +169,153 @@ pub fn find_companion_hwnd() -> Option<windows::Win32::Foundation::HWND> {
 }
 
 #[cfg(windows)]
-pub fn set_companion_pinned(pinned: bool) -> bool {
+fn find_active_office_hwnd() -> Option<windows::Win32::Foundation::HWND> {
+    use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetForegroundWindow, GetWindowRect, IsIconic, IsWindowVisible,
+    };
+
+    unsafe {
+        let fg = GetForegroundWindow();
+        if !fg.0.is_null() && IsWindowVisible(fg).as_bool() && !IsIconic(fg).as_bool() {
+            if is_office_exe(&hwnd_exe_name(fg)) {
+                return Some(fg);
+            }
+        }
+    }
+
+    struct OfficeCtx {
+        found: Option<HWND>,
+    }
+
+    unsafe extern "system" fn enum_office(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return BOOL(1);
+        }
+        if is_office_exe(&hwnd_exe_name(hwnd)) {
+            let mut rc = RECT::default();
+            if GetWindowRect(hwnd, &mut rc).is_ok()
+                && (rc.right - rc.left) >= 300
+                && (rc.bottom - rc.top) >= 200
+            {
+                let ctx = &mut *(lparam.0 as *mut OfficeCtx);
+                ctx.found = Some(hwnd);
+                return BOOL(0);
+            }
+        }
+        BOOL(1)
+    }
+
+    let mut ctx = OfficeCtx { found: None };
+    unsafe {
+        let _ = EnumWindows(Some(enum_office), LPARAM(&mut ctx as *mut _ as isize));
+    }
+    ctx.found
+}
+
+#[cfg(windows)]
+fn apply_topmost(hwnd: windows::Win32::Foundation::HWND, topmost: bool) {
     use windows::Win32::UI::WindowsAndMessaging::{
         SetWindowPos, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     };
+    let insert_after = if topmost { HWND_TOPMOST } else { HWND_NOTOPMOST };
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            insert_after,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
 
-    COMPANION_PINNED.store(pinned, Ordering::SeqCst);
+#[cfg(windows)]
+pub fn set_pin_mode(mode: &str) -> bool {
+    let val = match mode {
+        "off" | "false" => 0,
+        "always" => 2,
+        _ => 1,
+    };
+    PIN_MODE.store(val, Ordering::SeqCst);
     if let Some(hwnd) = find_companion_hwnd() {
-        let insert_after = if pinned { HWND_TOPMOST } else { HWND_NOTOPMOST };
-        unsafe {
-            let _ = SetWindowPos(
-                hwnd,
-                insert_after,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            );
-        }
+        apply_topmost(hwnd, val != 0);
         return true;
     }
     false
 }
 
 #[cfg(not(windows))]
-pub fn set_companion_pinned(pinned: bool) -> bool {
-    COMPANION_PINNED.store(pinned, Ordering::SeqCst);
+pub fn set_pin_mode(mode: &str) -> bool {
+    let val = match mode {
+        "off" | "false" => 0,
+        "always" => 2,
+        _ => 1,
+    };
+    PIN_MODE.store(val, Ordering::SeqCst);
+    false
+}
+
+#[cfg(windows)]
+pub fn dock_companion_to_office() -> bool {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowRect, SetWindowPos, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE,
+    };
+
+    let comp = match find_companion_hwnd() {
+        Some(h) => h,
+        None => return false,
+    };
+    let target = find_active_office_hwnd().unwrap_or(comp);
+
+    unsafe {
+        let mut rc = RECT::default();
+        if GetWindowRect(target, &mut rc).is_err() {
+            return false;
+        }
+        let hmon = MonitorFromWindow(target, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let work = if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            mi.rcWork
+        } else {
+            RECT {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1040,
+            }
+        };
+
+        let width = 460;
+        let height = (rc.bottom - rc.top).clamp(560, work.bottom - work.top);
+        let mut x = rc.right - width - 8;
+        if rc.right + width <= work.right {
+            x = rc.right;
+        }
+        x = x.clamp(work.left, (work.right - width).max(work.left));
+        let y = rc.top.clamp(work.top, (work.bottom - height).max(work.top));
+
+        let insert_after = if is_companion_pinned() {
+            HWND_TOPMOST
+        } else {
+            HWND_NOTOPMOST
+        };
+        let _ = SetWindowPos(comp, insert_after, x, y, width, height, SWP_NOACTIVATE);
+        true
+    }
+}
+
+#[cfg(not(windows))]
+pub fn dock_companion_to_office() -> bool {
     false
 }
 
@@ -85,7 +329,7 @@ pub fn open_companion_ui(port: u16) {
             let _ = ShowWindow(hwnd, SW_RESTORE);
             let _ = SetForegroundWindow(hwnd);
         }
-        let _ = set_companion_pinned(is_companion_pinned());
+        let _ = dock_companion_to_office();
         return;
     }
 
@@ -114,10 +358,9 @@ pub fn open_companion_ui(port: u16) {
     }
     #[cfg(windows)]
     std::thread::spawn(|| {
-        let want_pin = is_companion_pinned();
         for _ in 0..24 {
             std::thread::sleep(Duration::from_millis(300));
-            if set_companion_pinned(want_pin) {
+            if dock_companion_to_office() {
                 break;
             }
         }
@@ -171,13 +414,7 @@ pub fn is_wps_running() -> bool {
                     .position(|&c| c == 0)
                     .unwrap_or(entry.szExeFile.len());
                 let name = String::from_utf16_lossy(&entry.szExeFile[..len]).to_ascii_lowercase();
-                if name == "wps.exe"
-                    || name == "et.exe"
-                    || name == "wpp.exe"
-                    || name == "winword.exe"
-                    || name == "excel.exe"
-                    || name == "powerpnt.exe"
-                {
+                if is_office_exe(&name) {
                     found = true;
                     break;
                 }
@@ -214,16 +451,19 @@ pub fn spawn_tray(
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-        DispatchMessageW, GetCursorPos, GetMessageW, LoadIconW, PostQuitMessage, RegisterClassW,
-        SetForegroundWindow, TrackPopupMenu, TranslateMessage, CW_USEDEFAULT, IDI_APPLICATION,
-        MF_STRING, MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WINDOW_EX_STYLE, WM_APP, WM_COMMAND,
-        WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPED,
+        DispatchMessageW, GetCursorPos, GetForegroundWindow, GetMessageW, LoadIconW,
+        PostQuitMessage, RegisterClassW, SetForegroundWindow, TrackPopupMenu, TranslateMessage,
+        CW_USEDEFAULT, IDI_APPLICATION, MF_STRING, MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+        WINDOW_EX_STYLE, WM_APP, WM_COMMAND, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK,
+        WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPED,
     };
 
     const WM_TRAY: u32 = WM_APP + 1;
     const HOTKEY_COMPANION: i32 = 1;
     const VK_K: u32 = 0x4B;
     const CMD_OPEN_UI: usize = 1000;
+    const CMD_DOCK_UI: usize = 1003;
+    const CMD_AUTOSTART: usize = 1004;
     const CMD_UNLOAD: usize = 1001;
     const CMD_EXIT: usize = 1002;
 
@@ -233,6 +473,29 @@ pub fn spawn_tray(
     let _ = OPEN_UI_CB.set(on_open_ui);
     let _ = UNLOAD_CB.set(on_unload);
     let _ = EXIT_CB.set(on_exit);
+
+    // Smart-pin background watcher: in "smart" mode, keep companion TopMost only when Office/WPS or Companion is foreground
+    std::thread::spawn(|| {
+        let mut last_top: Option<bool> = None;
+        loop {
+            std::thread::sleep(Duration::from_millis(400));
+            let mode = PIN_MODE.load(Ordering::SeqCst);
+            if mode != 1 {
+                last_top = None;
+                continue;
+            }
+            if let Some(comp) = find_companion_hwnd() {
+                let fg = unsafe { GetForegroundWindow() };
+                let should_top = fg.0 == comp.0 || is_office_exe(&hwnd_exe_name(fg));
+                if last_top != Some(should_top) {
+                    apply_topmost(comp, should_top);
+                    last_top = Some(should_top);
+                }
+            } else {
+                last_top = None;
+            }
+        }
+    });
 
     fn to_wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -263,10 +526,19 @@ pub fn spawn_tray(
                     }
                 } else if ev == WM_RBUTTONUP {
                     if let Ok(menu) = CreatePopupMenu() {
+                        let auto_lbl = if is_autostart_enabled() {
+                            "开机自启 (已开启 · 点击关闭)"
+                        } else {
+                            "开机自启 (未开启 · 点击开启)"
+                        };
                         let lbl_ui = to_wide("打开 Office AI 伴生浮窗 (Alt+K)");
+                        let lbl_dock = to_wide("贴边吸附到 Office 右侧");
+                        let lbl_auto = to_wide(auto_lbl);
                         let lbl_unload = to_wide("释放本地显存 (Unload GPU)");
                         let lbl_exit = to_wide("退出 wps-ai-kit");
                         let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_UI, PCWSTR(lbl_ui.as_ptr()));
+                        let _ = AppendMenuW(menu, MF_STRING, CMD_DOCK_UI, PCWSTR(lbl_dock.as_ptr()));
+                        let _ = AppendMenuW(menu, MF_STRING, CMD_AUTOSTART, PCWSTR(lbl_auto.as_ptr()));
                         let _ = AppendMenuW(menu, MF_STRING, CMD_UNLOAD, PCWSTR(lbl_unload.as_ptr()));
                         let _ = AppendMenuW(menu, MF_STRING, CMD_EXIT, PCWSTR(lbl_exit.as_ptr()));
                         let mut pt = POINT::default();
@@ -293,6 +565,15 @@ pub fn spawn_tray(
                         let c = Arc::clone(cb);
                         std::thread::spawn(move || c());
                     }
+                } else if id == CMD_DOCK_UI {
+                    std::thread::spawn(|| {
+                        let _ = dock_companion_to_office();
+                    });
+                } else if id == CMD_AUTOSTART {
+                    std::thread::spawn(|| {
+                        let cur = is_autostart_enabled();
+                        let _ = set_autostart(!cur);
+                    });
                 } else if id == CMD_UNLOAD {
                     if let Some(cb) = UNLOAD_CB.get() {
                         let c = Arc::clone(cb);
@@ -359,7 +640,7 @@ pub fn spawn_tray(
         let _ = RegisterHotKey(hwnd, HOTKEY_COMPANION, MOD_ALT | MOD_NOREPEAT, VK_K);
 
         let mut tip = [0u16; 128];
-        let tip_w = to_wide("wps-ai-kit v3.3 (WPS + Office 伴生浮窗 Alt+K)");
+        let tip_w = to_wide("wps-ai-kit v3.4 (WPS + Office 伴生浮窗 Alt+K)");
         let copy_len = tip_w.len().min(127);
         tip[..copy_len].copy_from_slice(&tip_w[..copy_len]);
 

@@ -656,6 +656,50 @@ fn handle_request(mut req: Request, state: Arc<AppState>) {
                 Err(e) => respond_json(req, &origin, 500, json!({ "error": e })),
             }
         }
+        (Method::Post, "/office/paragraphs") => {
+            let body = read_json_body(&mut req).unwrap_or_else(|_| json!({}));
+            let start = body["start"].as_i64().unwrap_or(1) as i32;
+            let limit = body["limit"].as_i64().unwrap_or(40) as i32;
+            let keyword = body["keyword"].as_str().unwrap_or("");
+            match office_com::office_read_paragraphs(start, limit, keyword) {
+                Ok(v) => respond_json(req, &origin, 200, v),
+                Err(e) => respond_json(req, &origin, 500, json!({ "error": e })),
+            }
+        }
+        (Method::Post, "/office/insert-table") => {
+            let body = match read_json_body(&mut req) {
+                Ok(v) => v,
+                Err(e) => {
+                    respond_json(req, &origin, 400, json!({ "error": e }));
+                    return;
+                }
+            };
+            let rows: Vec<Vec<String>> = body["rows"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .map(|r| {
+                            r.as_array()
+                                .map(|cells| {
+                                    cells
+                                        .iter()
+                                        .map(|c| c.as_str().unwrap_or("").to_string())
+                                        .collect()
+                                })
+                                .unwrap_or_default()
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            match office_com::office_insert_table(&rows) {
+                Ok(v) => respond_json(req, &origin, 200, v),
+                Err(e) => respond_json(req, &origin, 500, json!({ "error": e })),
+            }
+        }
+        (Method::Post, "/office/excel/read") => match office_com::office_excel_read_selection() {
+            Ok(v) => respond_json(req, &origin, 200, v),
+            Err(e) => respond_json(req, &origin, 500, json!({ "error": e })),
+        },
         (Method::Post, "/office/excel/formula") => {
             let body = match read_json_body(&mut req) {
                 Ok(v) => v,
@@ -671,21 +715,178 @@ fn handle_request(mut req: Request, state: Arc<AppState>) {
                 Err(e) => respond_json(req, &origin, 500, json!({ "error": e })),
             }
         }
+        (Method::Get, "/office/ppt/slide") => match office_com::office_ppt_read_slide() {
+            Ok(v) => respond_json(req, &origin, 200, v),
+            Err(e) => respond_json(req, &origin, 500, json!({ "error": e })),
+        },
+        (Method::Post, "/office/ppt/notes") => {
+            let body = match read_json_body(&mut req) {
+                Ok(v) => v,
+                Err(e) => {
+                    respond_json(req, &origin, 400, json!({ "error": e }));
+                    return;
+                }
+            };
+            let notes = body["notes"].as_str().unwrap_or("");
+            match office_com::office_ppt_set_notes(notes) {
+                Ok(v) => respond_json(req, &origin, 200, v),
+                Err(e) => respond_json(req, &origin, 500, json!({ "error": e })),
+            }
+        }
+        (Method::Post, "/office/compare-ref") => {
+            let body = read_json_body(&mut req).unwrap_or_else(|_| json!({}));
+            let ref_path = body["refPath"].as_str().unwrap_or("").trim().trim_matches('"');
+            let mut ref_text = body["refText"].as_str().unwrap_or("").trim().to_string();
+            let mut ref_name = body["refName"].as_str().unwrap_or("参考范本").to_string();
+            if ref_text.is_empty() && !ref_path.is_empty() {
+                let p = Path::new(ref_path);
+                if p.is_file() {
+                    ref_name = p
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("参考范本")
+                        .to_string();
+                    match extract_file_text(p) {
+                        Ok(t) => ref_text = t,
+                        Err(e) => {
+                            respond_json(req, &origin, 400, json!({ "error": format!("读取范本失败: {}", e) }));
+                            return;
+                        }
+                    }
+                } else {
+                    respond_json(req, &origin, 404, json!({ "error": "找不到指定参考范本文件" }));
+                    return;
+                }
+            }
+            if ref_text.is_empty() {
+                let docs = state.refs.lock().unwrap();
+                if let Some(d) = docs.last() {
+                    ref_name = d.name.clone();
+                    ref_text = d.chunks.join("\n");
+                }
+            }
+            if ref_text.is_empty() {
+                respond_json(req, &origin, 400, json!({ "error": "请先提供参考范本路径或粘贴范本内容" }));
+                return;
+            }
+            let doc_res = match office_com::office_read_paragraphs(1, 200, "") {
+                Ok(v) => v,
+                Err(e) => {
+                    respond_json(req, &origin, 500, json!({ "error": e }));
+                    return;
+                }
+            };
+            let doc_name = doc_res["docName"].as_str().unwrap_or("当前文档").to_string();
+            let doc_text: String = doc_res["paragraphs"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|p| p["text"].as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .unwrap_or_default();
+            let doc_clip: String = doc_text.chars().take(6500).collect();
+            let ref_clip: String = ref_text.chars().take(6500).collect();
+            let ai_req = AiReq {
+                task: "custom".into(),
+                prompt: format!(
+                    "你是资深合同法务与标书审校专家。请将【当前文档】与【参考范本/标准要求】逐条比对，找出关键差异、缺失条款、金额/期限偏差或对我方不利的改动。严格仅输出 JSON 数组，每项包含 quote(当前文档原文精确片段10-30字)、severity(error或warn)、category(diff)、message(差异说明)、suggestion(修改建议)。不要输出任何 Markdown 围栏或多余文字。\n\n【参考范本：{}】\n{}",
+                    ref_name, ref_clip
+                ),
+                text: doc_clip,
+                lang: "zh-CN".into(),
+                doc_outline: doc_name.clone(),
+                use_refs: false,
+                messages: Vec::new(),
+            };
+            match run_ai_sync(&state.root_dir, &state.llama, &[], "", &ai_req) {
+                Ok(v) => {
+                    let raw = v["text"].as_str().unwrap_or("[]").trim();
+                    let cleaned = raw
+                        .trim_start_matches("```json")
+                        .trim_start_matches("```")
+                        .trim_end_matches("```")
+                        .trim();
+                    let issues: Value = serde_json::from_str(cleaned).unwrap_or_else(|_| {
+                        json!([{
+                            "quote": "",
+                            "severity": "warn",
+                            "category": "diff",
+                            "message": raw,
+                            "suggestion": "请核对上述比对结论"
+                        }])
+                    });
+                    respond_json(
+                        req,
+                        &origin,
+                        200,
+                        json!({
+                            "ok": true,
+                            "docName": doc_name,
+                            "refName": ref_name,
+                            "issues": issues
+                        }),
+                    );
+                }
+                Err(e) => respond_json(req, &origin, 500, json!({ "error": e })),
+            }
+        }
         (Method::Post, "/office/open-ui") => {
             let c = load_config(&state.root_dir);
             tray::open_companion_ui(c.port);
-            respond_json(req, &origin, 200, json!({ "ok": true, "pinned": tray::is_companion_pinned() }));
+            respond_json(
+                req,
+                &origin,
+                200,
+                json!({ "ok": true, "pinned": tray::is_companion_pinned(), "mode": tray::get_pin_mode_str() }),
+            );
+        }
+        (Method::Post, "/office/dock") => {
+            let docked = tray::dock_companion_to_office();
+            respond_json(req, &origin, 200, json!({ "ok": true, "docked": docked }));
         }
         (Method::Get, "/office/pin") => {
-            respond_json(req, &origin, 200, json!({ "ok": true, "pinned": tray::is_companion_pinned() }));
+            respond_json(
+                req,
+                &origin,
+                200,
+                json!({ "ok": true, "pinned": tray::is_companion_pinned(), "mode": tray::get_pin_mode_str() }),
+            );
         }
         (Method::Post, "/office/pin") => {
             let body = read_json_body(&mut req).unwrap_or_else(|_| json!({}));
-            let pinned = body["pinned"]
+            let mode = if let Some(m) = body["mode"].as_str() {
+                m.to_string()
+            } else if let Some(b) = body["pinned"].as_bool() {
+                if b { "always".to_string() } else { "off".to_string() }
+            } else {
+                match tray::get_pin_mode_str() {
+                    "smart" => "always".to_string(),
+                    "always" => "off".to_string(),
+                    _ => "smart".to_string(),
+                }
+            };
+            let found = tray::set_pin_mode(&mode);
+            respond_json(
+                req,
+                &origin,
+                200,
+                json!({ "ok": true, "pinned": tray::is_companion_pinned(), "mode": tray::get_pin_mode_str(), "found": found }),
+            );
+        }
+        (Method::Get, "/autostart") => {
+            respond_json(req, &origin, 200, json!({ "ok": true, "enabled": tray::is_autostart_enabled() }));
+        }
+        (Method::Post, "/autostart") => {
+            let body = read_json_body(&mut req).unwrap_or_else(|_| json!({}));
+            let target = body["enabled"]
                 .as_bool()
-                .unwrap_or_else(|| !tray::is_companion_pinned());
-            let found = tray::set_companion_pinned(pinned);
-            respond_json(req, &origin, 200, json!({ "ok": true, "pinned": pinned, "found": found }));
+                .unwrap_or_else(|| !tray::is_autostart_enabled());
+            match tray::set_autostart(target) {
+                Ok(en) => respond_json(req, &origin, 200, json!({ "ok": true, "enabled": en })),
+                Err(e) => respond_json(req, &origin, 500, json!({ "error": e })),
+            }
         }
         _ => respond_json(req, &origin, 404, json!({ "error": "unknown endpoint" })),
     }
