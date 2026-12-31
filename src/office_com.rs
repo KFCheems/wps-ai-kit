@@ -509,7 +509,7 @@ mod imp {
         let doc = get_prop_obj(&word, "ActiveDocument")?;
         let title = get_prop(&doc, "Name").map(|v| var_to_string(&v)).unwrap_or_default();
 
-        let mut paragraphs = Vec::new();
+        let mut paragraphs: Vec<(i32, String)> = Vec::new();
         if let Ok(ps) = get_prop_obj(&doc, "Paragraphs") {
             let count = get_prop(&ps, "Count").map(|v| var_to_i32(&v)).unwrap_or(0).min(1500);
             for i in 1..=count {
@@ -518,7 +518,7 @@ mod imp {
                         if let Ok(v) = get_prop(&rng, "Text") {
                             let t = clean_word_text(&var_to_string(&v));
                             if !t.is_empty() {
-                                paragraphs.push(t);
+                                paragraphs.push((i, t));
                             }
                         }
                     }
@@ -527,6 +527,7 @@ mod imp {
         }
 
         let mut tables = Vec::new();
+        let mut table_summaries = Vec::new();
         if let Ok(ts) = get_prop_obj(&doc, "Tables") {
             let t_count = get_prop(&ts, "Count").map(|v| var_to_i32(&v)).unwrap_or(0).min(50);
             for ti in 1..=t_count {
@@ -554,20 +555,188 @@ mod imp {
                         }
                         rows.push(row);
                     }
+                    let hdr = rows
+                        .first()
+                        .map(|r| {
+                            r.iter()
+                                .filter(|s| !s.is_empty())
+                                .take(3)
+                                .cloned()
+                                .collect::<Vec<_>>()
+                                .join(" · ")
+                        })
+                        .unwrap_or_default();
+                    table_summaries.push(json!({
+                        "index": ti,
+                        "rows": r_max,
+                        "cols": c_max,
+                        "preview": hdr
+                    }));
                     tables.push(rows);
                 }
             }
         }
 
         let req = AuditReq {
-            text: paragraphs.join("\n"),
+            text: String::new(),
+            paragraphs: paragraphs.clone(),
             tables,
         };
         let mut res = run_deterministic_audit(&req);
         res["document"] = json!(title);
         res["docName"] = json!(title);
         res["paragraphCount"] = json!(paragraphs.len());
+        res["tableSummaries"] = json!(table_summaries);
         Ok(res)
+    }
+
+    fn locate_word_range(doc: &IDispatch, paragraph_index: i32, quote: &str) -> Result<IDispatch, String> {
+        let base_rng = if paragraph_index > 0 {
+            let ps = get_prop_obj(doc, "Paragraphs")?;
+            let p = call_method_obj(&ps, "Item", vec![VARIANT::from(paragraph_index)])?;
+            get_prop_obj(&p, "Range")?
+        } else {
+            get_prop_obj(doc, "Content")?
+        };
+        let q = quote.trim();
+        if !q.is_empty() {
+            if let Ok(find) = get_prop_obj(&base_rng, "Find") {
+                let _ = call_method(&find, "ClearFormatting", Vec::new());
+                let q_short: String = q.chars().take(64).collect();
+                let _ = put_prop(&find, "Text", VARIANT::from(BSTR::from(q_short.as_str())));
+                let _ = put_prop(&find, "Forward", VARIANT::from(true));
+                let _ = put_prop(&find, "Wrap", VARIANT::from(0i32)); // wdFindStop within paragraph
+                if let Ok(v) = call_method(&find, "Execute", Vec::new()) {
+                    if var_to_bool(&v) {
+                        return Ok(base_rng);
+                    }
+                }
+            }
+        }
+        Ok(base_rng)
+    }
+
+    pub fn office_jump(paragraph_index: i32, quote: &str, table_index: i32) -> Result<Value, String> {
+        let _com = ComScope::enter();
+        let word = get_word_app().ok_or_else(|| "未检测到正在运行的 Word / WPS".to_string())?;
+        let doc = get_prop_obj(&word, "ActiveDocument")?;
+        let target_rng = if table_index > 0 {
+            let ts = get_prop_obj(&doc, "Tables")?;
+            let tbl = call_method_obj(&ts, "Item", vec![VARIANT::from(table_index)])?;
+            get_prop_obj(&tbl, "Range")?
+        } else {
+            locate_word_range(&doc, paragraph_index, quote)?
+        };
+        let _ = call_method(&target_rng, "Select", Vec::new());
+        if let Ok(win) = get_prop_obj(&word, "ActiveWindow") {
+            let _ = call_method(&win, "ScrollIntoView", vec![VARIANT::from(target_rng), VARIANT::from(true)]);
+        }
+        Ok(json!({
+            "ok": true,
+            "paragraphIndex": paragraph_index,
+            "tableIndex": table_index
+        }))
+    }
+
+    pub fn office_inline_fix(
+        paragraph_index: i32,
+        quote: &str,
+        replacement: &str,
+        track_changes: bool,
+    ) -> Result<Value, String> {
+        if quote.trim().is_empty() {
+            return Err("缺少待替换原文定位片段".into());
+        }
+        let _com = ComScope::enter();
+        let word = get_word_app().ok_or_else(|| "未检测到正在运行的 Word / WPS".to_string())?;
+        let doc = get_prop_obj(&word, "ActiveDocument")?;
+        let prot = get_prop(&doc, "ProtectionType").map(|v| var_to_i32(&v)).unwrap_or(-1);
+        let (_m, writable, reason) = protection_info(prot);
+        if !writable {
+            return Err(reason.to_string());
+        }
+        let rng = locate_word_range(&doc, paragraph_index, quote)?;
+        let found_txt = get_prop(&rng, "Text").map(|v| var_to_string(&v)).unwrap_or_default();
+        if !found_txt.contains(quote.trim()) {
+            return Err(format!("第 {} 段未匹配到「{}」", paragraph_index, quote));
+        }
+        let undo = get_prop_obj(&word, "UndoRecord").ok();
+        if let Some(ref u) = undo {
+            let _ = call_method(u, "StartCustomRecord", vec![VARIANT::from(BSTR::from("WPS AI Kit 原地修复"))]);
+        }
+        let prev_track = get_prop(&doc, "TrackRevisions").map(|v| var_to_bool(&v)).unwrap_or(false);
+        let need_track = track_changes && prot != 0;
+        if need_track && !prev_track {
+            let _ = put_prop(&doc, "TrackRevisions", VARIANT::from(true));
+        }
+        let put_res = put_prop(&rng, "Text", VARIANT::from(BSTR::from(replacement)));
+        if need_track && !prev_track {
+            let _ = put_prop(&doc, "TrackRevisions", VARIANT::from(false));
+        }
+        if let Some(ref u) = undo {
+            let _ = call_method(u, "EndCustomRecord", Vec::new());
+        }
+        put_res?;
+        let _ = call_method(&rng, "Select", Vec::new());
+        if let Ok(win) = get_prop_obj(&word, "ActiveWindow") {
+            let _ = call_method(&win, "ScrollIntoView", vec![VARIANT::from(rng), VARIANT::from(true)]);
+        }
+        Ok(json!({
+            "ok": true,
+            "tracked": track_changes || prot == 0,
+            "paragraphIndex": paragraph_index,
+            "replaced": quote,
+            "with": replacement
+        }))
+    }
+
+    pub fn office_batch_fix(items: &[Value], track_changes: bool) -> Result<Value, String> {
+        let _com = ComScope::enter();
+        let word = get_word_app().ok_or_else(|| "未检测到正在运行的 Word / WPS".to_string())?;
+        let doc = get_prop_obj(&word, "ActiveDocument")?;
+        let prot = get_prop(&doc, "ProtectionType").map(|v| var_to_i32(&v)).unwrap_or(-1);
+        let (_m, writable, reason) = protection_info(prot);
+        if !writable {
+            return Err(reason.to_string());
+        }
+        let undo = get_prop_obj(&word, "UndoRecord").ok();
+        if let Some(ref u) = undo {
+            let _ = call_method(u, "StartCustomRecord", vec![VARIANT::from(BSTR::from("WPS AI Kit 批量格式修复"))]);
+        }
+        let prev_track = get_prop(&doc, "TrackRevisions").map(|v| var_to_bool(&v)).unwrap_or(false);
+        let need_track = track_changes && prot != 0;
+        if need_track && !prev_track {
+            let _ = put_prop(&doc, "TrackRevisions", VARIANT::from(true));
+        }
+        let mut fixed = 0usize;
+        for it in items {
+            let pidx = it["paragraphIndex"].as_i64().unwrap_or(0) as i32;
+            let q = it["quote"].as_str().unwrap_or("").trim();
+            let rep = it["replacement"].as_str().unwrap_or("");
+            if q.is_empty() { continue; }
+            if let Ok(rng) = locate_word_range(&doc, pidx, q) {
+                let ft = get_prop(&rng, "Text").map(|v| var_to_string(&v)).unwrap_or_default();
+                if ft.contains(q) && put_prop(&rng, "Text", VARIANT::from(BSTR::from(rep))).is_ok() {
+                    fixed += 1;
+                }
+            }
+        }
+        if need_track && !prev_track {
+            let _ = put_prop(&doc, "TrackRevisions", VARIANT::from(false));
+        }
+        if let Some(ref u) = undo {
+            let _ = call_method(u, "EndCustomRecord", Vec::new());
+        }
+        Ok(json!({ "ok": true, "fixed": fixed, "tracked": track_changes || prot == 0 }))
+    }
+
+    pub fn office_undo(times: i32) -> Result<Value, String> {
+        let _com = ComScope::enter();
+        let word = get_word_app().ok_or_else(|| "未检测到正在运行的 Word / WPS".to_string())?;
+        let doc = get_prop_obj(&word, "ActiveDocument")?;
+        let n = times.clamp(1, 5);
+        let _ = call_method(&doc, "Undo", vec![VARIANT::from(n)])?;
+        Ok(json!({ "ok": true, "undone": n }))
     }
 
     pub fn office_read_paragraphs(start: i32, limit: i32, keyword: &str) -> Result<Value, String> {
@@ -828,9 +997,10 @@ mod imp {
 
 #[cfg(windows)]
 pub use imp::{
-    office_add_comments, office_audit_active_word, office_excel_read_selection,
-    office_excel_set_formula, office_insert_table, office_ppt_read_slide, office_ppt_set_notes,
-    office_read_paragraphs, office_read_table, office_replace, office_status,
+    office_add_comments, office_audit_active_word, office_batch_fix, office_excel_read_selection,
+    office_excel_set_formula, office_inline_fix, office_insert_table, office_jump,
+    office_ppt_read_slide, office_ppt_set_notes, office_read_paragraphs, office_read_table,
+    office_replace, office_status, office_undo,
 };
 
 #[cfg(not(windows))]
@@ -841,6 +1011,14 @@ pub fn office_replace(_text: &str, _track: bool) -> Result<Value, String> { Err(
 pub fn office_add_comments(_items: &[Value]) -> Result<Value, String> { Err("Windows only".into()) }
 #[cfg(not(windows))]
 pub fn office_audit_active_word() -> Result<Value, String> { Err("Windows only".into()) }
+#[cfg(not(windows))]
+pub fn office_jump(_p: i32, _q: &str, _t: i32) -> Result<Value, String> { Err("Windows only".into()) }
+#[cfg(not(windows))]
+pub fn office_inline_fix(_p: i32, _q: &str, _r: &str, _t: bool) -> Result<Value, String> { Err("Windows only".into()) }
+#[cfg(not(windows))]
+pub fn office_batch_fix(_items: &[Value], _t: bool) -> Result<Value, String> { Err("Windows only".into()) }
+#[cfg(not(windows))]
+pub fn office_undo(_n: i32) -> Result<Value, String> { Err("Windows only".into()) }
 #[cfg(not(windows))]
 pub fn office_read_paragraphs(_s: i32, _l: i32, _k: &str) -> Result<Value, String> { Err("Windows only".into()) }
 #[cfg(not(windows))]

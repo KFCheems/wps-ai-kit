@@ -1,679 +1,838 @@
-(function () {
+(() => {
   'use strict';
 
-  const BASE = window.location.origin;
-  const TOKEN = window.WPS_AI_TOKEN || '';
-
-  let lastStatus = { active: false, host: 'none' };
-  let lastHostRendered = '';
-  let lastSelText = '';
-  let selUserEdited = false;
-  let lastRewriteText = '';
-  let lastAuditIssues = [];
-  let agentHistory = [];
-  let pinMode = 'smart';
-  let execMode = 'auto'; // auto | rewrite | agent
-  let loadedConfig = null;
-  let autoStartEnabled = false;
-  let currentAbort = null;
-
+  const API = location.origin;
+  const TOKEN = () => window.WPS_AI_TOKEN || '';
   const $ = (id) => document.getElementById(id);
 
-  function toast(msg) {
+  const state = {
+    view: 'work',
+    mode: 'auto',
+    docName: '',
+    host: '',
+    paragraphs: 0,
+    tables: 0,
+    selection: '',
+    pinMode: 'smart',
+    issues: [],
+    tableSummaries: [],
+    resolvedSet: new Set(),
+    lastAuditDoc: '',
+    lastRewriteSource: '',
+    busy: false,
+  };
+
+  function toast(msg, ms = 2200) {
     const el = $('toast');
+    if (!el) return;
     el.textContent = msg;
     el.classList.add('show');
-    clearTimeout(el._t);
-    el._t = setTimeout(() => el.classList.remove('show'), 2100);
+    clearTimeout(toast._t);
+    toast._t = setTimeout(() => el.classList.remove('show'), ms);
   }
 
-  async function api(path, method = 'GET', body = null) {
-    const opts = { method, headers: { 'x-wps-token': TOKEN } };
+  function escHtml(s) {
+    return String(s || '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
+
+  async function api(path, body = null, method = null) {
+    const m = method || (body !== null ? 'POST' : 'GET');
+    const headers = { 'x-wps-token': TOKEN() };
+    const opts = { method: m, headers };
     if (body !== null) {
-      opts.headers['Content-Type'] = 'application/json';
+      headers['content-type'] = 'application/json';
       opts.body = JSON.stringify(body);
     }
-    const resp = await fetch(BASE + path, opts);
+    const resp = await fetch(API + path, opts);
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok) throw new Error(data.error || ('HTTP ' + resp.status));
     return data;
   }
 
-  function escapeHtml(s) {
-    return String(s || '')
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;');
-  }
-
-  function renderDiffHtml(oldStr, newStr) {
-    const a = Array.from(oldStr || '');
-    const b = Array.from(newStr || '');
-    if (a.length === 0 || b.length === 0 || a.length * b.length > 400000) {
-      return escapeHtml(newStr);
+  function postNative(cmd) {
+    if (window.ipc && typeof window.ipc.postMessage === 'function') {
+      window.ipc.postMessage(cmd);
+      return true;
     }
-    const n = a.length;
-    const m = b.length;
-    const dp = new Uint16Array((n + 1) * (m + 1));
-    for (let i = n - 1; i >= 0; i--) {
-      for (let j = m - 1; j >= 0; j--) {
-        const idx = i * (m + 1) + j;
-        if (a[i] === b[j]) dp[idx] = dp[(i + 1) * (m + 1) + (j + 1)] + 1;
-        else {
-          const d1 = dp[(i + 1) * (m + 1) + j];
-          const d2 = dp[i * (m + 1) + (j + 1)];
-          dp[idx] = d1 >= d2 ? d1 : d2;
-        }
-      }
-    }
-    let i = 0, j = 0, html = '';
-    while (i < n && j < m) {
-      if (a[i] === b[j]) { html += escapeHtml(a[i++]); j++; }
-      else if (dp[(i + 1) * (m + 1) + j] >= dp[i * (m + 1) + (j + 1)]) {
-        html += '<span class="diff-del">' + escapeHtml(a[i++]) + '</span>';
-      } else {
-        html += '<span class="diff-ins">' + escapeHtml(b[j++]) + '</span>';
-      }
-    }
-    while (i < n) html += '<span class="diff-del">' + escapeHtml(a[i++]) + '</span>';
-    while (j < m) html += '<span class="diff-ins">' + escapeHtml(b[j++]) + '</span>';
-    return html;
+    return false;
   }
 
-  function scrollFeed() {
-    const sc = $('aiScroll');
-    sc.scrollTop = sc.scrollHeight;
-  }
-
-  function renderPinBtn() {
-    const btn = $('btnPin');
-    btn.classList.toggle('active', pinMode !== 'off');
-    btn.textContent = pinMode === 'always' ? '全局置顶' : pinMode === 'smart' ? '智能置顶' : '未置顶';
-  }
-
-  async function syncPinState() {
-    try {
-      const r = await api('/office/pin');
-      pinMode = r.mode || (r.pinned ? 'smart' : 'off');
-      renderPinBtn();
-    } catch (_) {}
-  }
-
-  // Host-adaptive quick actions
-  const HOST_ACTIONS = {
-    word: [
-      { label: '修订润色', kind: 'rewrite', prompt: '润色文字使其更专业流畅，保持原意不变' },
-      { label: '精简压缩', kind: 'rewrite', prompt: '精简压缩为更凝练的表达，保留关键数据与条款' },
-      { label: '正式条款', kind: 'rewrite', prompt: '改写为严谨规范的正式合同条款表述' },
-      { label: '风险审阅', kind: 'rewrite', prompt: '以法务与业务审核视角逐条指出风险点并给出修改建议' },
-      { label: '0ms 体检', kind: 'agent', prompt: '对当前文档执行确定性体检，汇总高危问题并写入批注' },
-      { label: '剪贴板 OCR', kind: 'ocr' },
-    ],
-    excel: [
-      { label: '分析选区', kind: 'agent', prompt: '读取当前 Excel 选区数据并分析关键指标与异常' },
-      { label: '生成公式', kind: 'agent', prompt: '读取当前 Excel 选区并给出可直接写入的汇总公式' },
-      { label: '清洗规范', kind: 'rewrite', prompt: '清洗并规范化当前单元格文本格式' },
-      { label: '中英互译', kind: 'rewrite', prompt: '中英互译，术语准确' },
-      { label: '剪贴板 OCR', kind: 'ocr' },
-      { label: '切到体检', kind: 'tab', tab: 'audit' },
-    ],
-    powerpoint: [
-      { label: '写演讲稿', kind: 'agent', prompt: '读取当前 PPT 页全部内容，为其撰写自然流畅的演讲稿并直接写入本页备注' },
-      { label: '精简要点', kind: 'rewrite', prompt: '将选中文本提炼为适合 PPT 展示的 3 条核心要点' },
-      { label: '专业润色', kind: 'rewrite', prompt: '润色为更具说服力的汇报演示文案' },
-      { label: '中英互译', kind: 'rewrite', prompt: '中英互译，适合商务演示' },
-      { label: '剪贴板 OCR', kind: 'ocr' },
-      { label: '切到设置', kind: 'tab', tab: 'settings' },
-    ],
+  // Native file drag-drop hooks invoked by Rust wry
+  window.__onNativeDragState = (active) => {
+    const ov = $('dropOverlay');
+    if (ov) ov.classList.toggle('show', !!active);
   };
 
-  function renderHostActions(host) {
-    const key = HOST_ACTIONS[host] ? host : 'word';
-    if (lastHostRendered === key) return;
-    lastHostRendered = key;
-    const grid = $('actionGrid');
-    grid.innerHTML = '';
-    HOST_ACTIONS[key].forEach((act) => {
-      const btn = document.createElement('button');
-      btn.className = 'act-card';
-      btn.textContent = act.label;
-      btn.addEventListener('click', () => {
-        if (act.kind === 'rewrite') runStreamRewrite(act.prompt, act.label);
-        else if (act.kind === 'agent') runAgent(act.prompt);
-        else if (act.kind === 'ocr') runClipboardOcr();
-        else if (act.kind === 'tab') switchTab(act.tab);
-      });
-      grid.appendChild(btn);
-    });
+  window.__onNativeFileDrop = (filePath) => {
+    const ov = $('dropOverlay');
+    if (ov) ov.classList.remove('show');
+    if (!filePath) return;
+    switchView('audit');
+    $('refDrawer').classList.add('open');
+    $('refPath').value = filePath;
+    toast('已加载范本，点击「AI 逐条比对」开始');
+  };
+
+  // Filter out self-comment text from selection pill noise
+  function isSelfCommentNoise(txt) {
+    const t = (txt || '').trim();
+    return /^\[(placeholder|punctuation|rmb|entity|diff|date|number)\]/i.test(t)
+      || t.includes('建议: 交付前请替换为确定内容');
   }
 
-  function updateSelPreview() {
-    const txt = ($('selInput').value || '').trim();
-    if (!txt) {
-      $('selPreview').textContent = '在文档中选中文字后自动同步（点击可手动输入）';
-    } else {
-      const snip = txt.replace(/\s+/g, ' ').slice(0, 38);
-      $('selPreview').innerHTML = '<strong>已选 ' + txt.length + ' 字</strong> · ' + escapeHtml(snip) + (txt.length > 38 ? '…' : '');
+  // Switch between Work / Audit views
+  function switchView(name) {
+    state.view = name;
+    document.querySelectorAll('.seg-btn').forEach((b) => {
+      b.classList.toggle('active', b.dataset.view === name);
+    });
+    $('viewWork').classList.toggle('active', name === 'work');
+    $('viewAudit').classList.toggle('active', name === 'audit');
+    if (name === 'audit' && state.issues.length === 0 && state.docName) {
+      runAudit(false);
     }
   }
 
-  async function pollStatus() {
+  // Update pin button visuals
+  function renderPin() {
+    const btn = $('btnPin');
+    if (!btn) return;
+    const map = { smart: '智能', always: '常驻', off: '不置顶' };
+    btn.textContent = map[state.pinMode] || '智能';
+    btn.classList.toggle('active', state.pinMode !== 'off');
+  }
+
+  // Poll active Office status
+  async function syncOfficeStatus(forceAudit = false) {
     try {
       const st = await api('/office/status');
-      lastStatus = st;
-      const dot = $('hostDot');
-      const docName = $('docName');
-      const docMeta = $('docMeta');
-      const compatTag = $('compatTag');
-      const restrictTag = $('restrictTag');
-
-      if (!st.active) {
-        dot.className = 'host-dot none';
-        dot.textContent = '○';
-        docName.textContent = '等待 Office / WPS 文档';
-        docMeta.textContent = '打开 Word / Excel / PPT 后自动连接';
-        compatTag.style.display = 'none';
-        restrictTag.style.display = 'none';
-        renderHostActions('word');
+      const isConn = !!(st && (st.active || st.connected));
+      if (!isConn) {
+        $('docName').textContent = '等待连接 Word / WPS...';
+        $('docMeta').textContent = '打开任意文档后自动同步';
+        $('hostBadge').textContent = 'W';
+        $('hostBadge').className = 'host-badge idle';
         return;
       }
+      const prevDoc = state.docName;
+      state.docName = st.docName || '未命名文档';
+      state.host = st.host || 'word';
+      state.paragraphs = st.paragraphs || 0;
+      state.tables = st.tables || 0;
+      const rawSel = (st.selectionText || st.selection || '').trim();
+      state.selection = isSelfCommentNoise(rawSel) ? '' : rawSel;
 
-      const h = st.host || 'word';
-      dot.className = 'host-dot ' + (h === 'powerpoint' ? 'ppt' : h);
-      dot.textContent = h === 'word' ? 'W' : h === 'excel' ? 'X' : h === 'powerpoint' ? 'P' : '•';
-      const dName = st.docName || '(未命名文档)';
-      docName.textContent = dName;
+      $('docName').textContent = state.docName;
+      $('docName').title = state.docName;
+      $('docMeta').textContent = `${state.paragraphs} 段 · ${state.tables} 表${st.writable === false ? ' · 只读' : ''}`;
 
-      if (h === 'excel') {
-        docMeta.textContent = (st.sheetName || 'Sheet') + ' · ' + (st.address || '');
-      } else if (h === 'powerpoint') {
-        docMeta.textContent = '第 ' + (st.slideIndex || 1) + ' / ' + (st.slides || 1) + ' 页';
+      const badge = $('hostBadge');
+      if (state.host === 'excel') {
+        badge.textContent = 'X';
+        badge.className = 'host-badge excel';
+      } else if (state.host === 'ppt') {
+        badge.textContent = 'P';
+        badge.className = 'host-badge ppt';
       } else {
-        docMeta.textContent = (st.paragraphs || 0) + ' 段 · ' + (st.tables || 0) + ' 表';
+        badge.textContent = 'W';
+        badge.className = 'host-badge';
       }
 
-      const isCompat = h === 'word' && /\.doc$/i.test(dName);
-      const isRestrict = h === 'word' && st.writable === false;
-      compatTag.style.display = isCompat ? 'inline-block' : 'none';
-      restrictTag.style.display = isRestrict ? 'inline-block' : 'none';
+      const pill = $('selPill');
+      const selEl = $('selText');
+      if (state.selection) {
+        pill.classList.add('has-sel');
+        const preview = state.selection.replace(/\s+/g, ' ').slice(0, 38);
+        selEl.innerHTML = `<b>已选 ${state.selection.length} 字</b> · ${escHtml(preview)}${state.selection.length > 38 ? '…' : ''}`;
+      } else {
+        pill.classList.remove('has-sel');
+        selEl.textContent = '未选中正文，可直接提问或点击下方脉搏卡处理问题';
+      }
 
-      renderHostActions(h);
+      if ((state.docName && state.docName !== prevDoc && state.docName !== state.lastAuditDoc) || forceAudit) {
+        state.lastAuditDoc = state.docName;
+        runAudit(true);
+      }
+    } catch (_) {
+      // silent during transient poll
+    }
+  }
 
-      const selStr = typeof st.selectionText === 'string' ? st.selectionText : '';
-      if (selStr !== lastSelText) {
-        lastSelText = selStr;
-        if (!selUserEdited && selStr.trim().length > 0) {
-          $('selInput').value = selStr;
-          updateSelPreview();
+  // Run 0ms deterministic audit and populate both Document Pulse & Audit Stream
+  async function runAudit(silent = false) {
+    try {
+      if (!silent) $('pulseTitle').textContent = '文档脉搏 · 扫描中...';
+      const res = await api('/office/audit', {});
+      const list = Array.isArray(res.issues) ? res.issues : [];
+      state.issues = list.map((it, idx) => ({ ...it, _id: idx }));
+      state.tableSummaries = Array.isArray(res.tableSummaries) ? res.tableSummaries : [];
+      state.resolvedSet.clear();
+      renderPulse();
+      renderAuditList();
+      if (!silent) toast(`扫描完成，发现 ${state.issues.length} 项`);
+    } catch (e) {
+      $('pulseTitle').textContent = '文档脉搏 · 暂未连接 Word';
+      if (!silent) toast('体检失败: ' + e.message);
+    }
+  }
+
+  function remainingIssues() {
+    return state.issues.filter((it) => !state.resolvedSet.has(it._id));
+  }
+
+  function fixableIssues() {
+    return remainingIssues().filter((it) => it.fixable && it.quote && typeof it.replacement === 'string');
+  }
+
+  function renderPulse() {
+    const rem = remainingIssues();
+    const fixable = fixableIssues();
+    const ph = rem.filter((i) => i.kind === 'placeholder');
+    const errs = rem.filter((i) => i.severity === 'error');
+
+    const dot = $('pulseDot');
+    const title = $('pulseTitle');
+    const stats = $('pulseStats');
+    const actions = $('pulseActions');
+    const badge = $('auditBadge');
+
+    badge.textContent = String(rem.length);
+    badge.classList.toggle('hidden', state.issues.length === 0);
+    badge.classList.toggle('ok', rem.length === 0 && state.issues.length > 0);
+
+    if (rem.length === 0) {
+      dot.className = 'pulse-dot';
+      title.textContent = state.issues.length > 0 ? '文档脉搏 · 全部问题已清零' : '文档脉搏 · 状态良好';
+    } else if (errs.length > 0) {
+      dot.className = 'pulse-dot err';
+      title.textContent = `文档脉搏 · 待处理 ${rem.length} 项`;
+    } else {
+      dot.className = 'pulse-dot warn';
+      title.textContent = `文档脉搏 · 待处理 ${rem.length} 项`;
+    }
+
+    const chips = [];
+    if (errs.length > 0) chips.push(`<span class="stat-chip err">高危 ${errs.length}</span>`);
+    if (fixable.length > 0) chips.push(`<span class="stat-chip fix">可一键修复 ${fixable.length}</span>`);
+    if (ph.length > 0) chips.push(`<span class="stat-chip ph">待填占位符 ${ph.length}</span>`);
+    if (chips.length === 0) chips.push('<span class="stat-chip fix">0 处明显格式或占位符问题</span>');
+    stats.innerHTML = chips.join('');
+
+    actions.innerHTML = '';
+    if (rem.length > 0) {
+      const btnGo = document.createElement('button');
+      btnGo.className = 'btn primary sm';
+      btnGo.textContent = `进入审校消项 (${rem.length})`;
+      btnGo.onclick = () => switchView('audit');
+      actions.appendChild(btnGo);
+    }
+    if (fixable.length > 0) {
+      const btnFix = document.createElement('button');
+      btnFix.className = 'btn ok sm';
+      btnFix.textContent = `一键修复格式 (${fixable.length})`;
+      btnFix.onclick = () => runBatchFix();
+      actions.appendChild(btnFix);
+    }
+
+    // Table jump strip
+    const tStrip = $('tableStrip');
+    if (state.tableSummaries.length > 0) {
+      tStrip.style.display = 'flex';
+      tStrip.innerHTML = '';
+      state.tableSummaries.slice(0, 8).forEach((t) => {
+        const b = document.createElement('button');
+        b.className = 'tbl-chip';
+        const idx = t.tableIndex || t.index || 1;
+        b.textContent = `表 ${idx} (${t.rows || '?'}×${t.cols || '?'})`;
+        b.title = t.preview || `跳转到第 ${idx} 个表格`;
+        b.onclick = () => jumpToOffice(0, idx, '');
+        tStrip.appendChild(b);
+      });
+    } else {
+      tStrip.style.display = 'none';
+    }
+  }
+
+  // Highlight quote inside context snippet
+  function highlightContext(ctx, quote) {
+    const raw = ctx || quote || '';
+    if (!quote) return escHtml(raw);
+    const idx = raw.indexOf(quote);
+    if (idx < 0) return `<mark>${escHtml(quote)}</mark>`;
+    return escHtml(raw.slice(0, idx))
+      + `<mark>${escHtml(quote)}</mark>`
+      + escHtml(raw.slice(idx + quote.length));
+  }
+
+  function renderAuditList() {
+    const total = state.issues.length;
+    const done = state.resolvedSet.size;
+    $('progText').textContent = `已处理 ${done} / ${total}`;
+    $('progFill').style.width = total > 0 ? `${Math.round((done / total) * 100)}%` : '0%';
+
+    const fixable = fixableIssues();
+    const btnBatch = $('btnBatchFix');
+    if (fixable.length > 0) {
+      btnBatch.style.display = 'inline-flex';
+      btnBatch.textContent = `一键修复全部格式 (${fixable.length})`;
+    } else {
+      btnBatch.style.display = 'none';
+    }
+
+    const box = $('issueList');
+    box.innerHTML = '';
+    if (total === 0) {
+      box.innerHTML = '<div style="text-align:center;color:var(--muted);padding:32px 12px">当前文档未检出待处理项，可点击上方「参考范本比对」进行 AI 逐条核对</div>';
+      return;
+    }
+
+    // Sort unresolved first
+    const ordered = [...state.issues].sort((a, b) => {
+      const ra = state.resolvedSet.has(a._id) ? 1 : 0;
+      const rb = state.resolvedSet.has(b._id) ? 1 : 0;
+      return ra - rb;
+    });
+
+    ordered.forEach((it) => {
+      const isDone = state.resolvedSet.has(it._id);
+      const card = document.createElement('div');
+      card.className = 'issue-card' + (it.severity === 'error' ? ' err' : '') + (isDone ? ' resolved' : '');
+
+      const catLabel = it.categoryLabel || (it.category === 'diff' ? '范本差异' : it.category || '提醒');
+      const locText = it.paragraphIndex > 0
+        ? `第 ${it.paragraphIndex} 段`
+        : (it.tableIndex > 0 ? `表 ${it.tableIndex}` : '全文定位');
+
+      card.innerHTML = `
+        <div class="issue-head">
+          <div class="issue-tags">
+            <span class="cat-tag">${escHtml(isDone ? '已处理' : catLabel)}</span>
+            <span class="loc-tag">${escHtml(locText)}</span>
+          </div>
+          <span style="font-size:11px;color:var(--muted)">点击定位</span>
+        </div>
+        <div class="ctx-box">${highlightContext(it.context, it.quote)}</div>
+        <div class="issue-msg">${escHtml(it.message || '')}</div>
+        ${it.suggestion ? `<div class="issue-sug">${escHtml(it.suggestion)}</div>` : ''}
+      `;
+
+      // Click card body -> COM jump to exact paragraph/quote in Word
+      card.addEventListener('click', (ev) => {
+        if (ev.target.closest('button, input')) return;
+        jumpToOffice(it.paragraphIndex || 0, it.tableIndex || 0, it.quote || '');
+      });
+
+      const foot = document.createElement('div');
+      foot.className = 'issue-foot';
+
+      if (!isDone) {
+        if (it.fixable && it.quote && typeof it.replacement === 'string') {
+          const bFix = document.createElement('button');
+          bFix.className = 'btn ok sm';
+          bFix.textContent = '一键修订修复';
+          bFix.onclick = async () => {
+            bFix.disabled = true;
+            try {
+              await api('/office/fix', {
+                paragraphIndex: it.paragraphIndex || 0,
+                quote: it.quote,
+                replacement: it.replacement,
+                trackChanges: true,
+              });
+              state.resolvedSet.add(it._id);
+              $('btnAuditUndo').style.display = 'inline-flex';
+              renderPulse();
+              renderAuditList();
+              toast('已以修订模式原地修复');
+            } catch (e) {
+              toast('修复失败: ' + e.message);
+              bFix.disabled = false;
+            }
+          };
+          foot.appendChild(bFix);
+        } else if (it.kind === 'placeholder' && it.quote) {
+          const inp = document.createElement('input');
+          inp.className = 'fill-inp';
+          inp.placeholder = `填入替换「${it.quote}」的内容...`;
+          const bFill = document.createElement('button');
+          bFill.className = 'btn primary sm';
+          bFill.textContent = '原地填入';
+          const doFill = async () => {
+            const val = inp.value.trim();
+            if (!val) { inp.focus(); return; }
+            bFill.disabled = true;
+            try {
+              await api('/office/fix', {
+                paragraphIndex: it.paragraphIndex || 0,
+                quote: it.quote,
+                replacement: val,
+                trackChanges: true,
+              });
+              state.resolvedSet.add(it._id);
+              $('btnAuditUndo').style.display = 'inline-flex';
+              renderPulse();
+              renderAuditList();
+              toast('已原地填入并保留修订痕迹');
+            } catch (e) {
+              toast('填入失败: ' + e.message);
+              bFill.disabled = false;
+            }
+          };
+          bFill.onclick = doFill;
+          inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') doFill(); });
+          foot.appendChild(inp);
+          foot.appendChild(bFill);
         }
+
+        const bCom = document.createElement('button');
+        bCom.className = 'btn sm';
+        bCom.textContent = '批注';
+        bCom.onclick = async () => {
+          bCom.disabled = true;
+          try {
+            await api('/office/comment', {
+              quote: it.quote || '',
+              comment: `[${catLabel}] ${it.message}${it.suggestion ? ' | ' + it.suggestion : ''}`,
+            });
+            state.resolvedSet.add(it._id);
+            renderPulse();
+            renderAuditList();
+            toast('已添加 Word 批注');
+          } catch (e) {
+            toast('批注失败: ' + e.message);
+            bCom.disabled = false;
+          }
+        };
+        foot.appendChild(bCom);
+
+        const bSkip = document.createElement('button');
+        bSkip.className = 'btn sm';
+        bSkip.textContent = '忽略';
+        bSkip.onclick = () => {
+          state.resolvedSet.add(it._id);
+          renderPulse();
+          renderAuditList();
+        };
+        foot.appendChild(bSkip);
+      } else {
+        const bUndo = document.createElement('button');
+        bUndo.className = 'btn sm';
+        bUndo.textContent = '恢复待处理';
+        bUndo.onclick = () => {
+          state.resolvedSet.delete(it._id);
+          renderPulse();
+          renderAuditList();
+        };
+        foot.appendChild(bUndo);
       }
+
+      card.appendChild(foot);
+      box.appendChild(card);
+    });
+  }
+
+  async function jumpToOffice(paragraphIndex, tableIndex, quote) {
+    try {
+      await api('/office/jump', { paragraphIndex, tableIndex, quote });
+      toast(tableIndex > 0 ? `已定位到表 ${tableIndex}` : (paragraphIndex > 0 ? `已定位到第 ${paragraphIndex} 段` : '已在文档中高亮定位'));
+    } catch (e) {
+      toast('定位失败: ' + e.message);
+    }
+  }
+
+  async function runBatchFix() {
+    const list = fixableIssues();
+    if (list.length === 0) return;
+    try {
+      const items = list.map((i) => ({
+        paragraphIndex: i.paragraphIndex || 0,
+        quote: i.quote,
+        replacement: i.replacement,
+      }));
+      const res = await api('/office/batch-fix', { items, trackChanges: true });
+      list.forEach((i) => state.resolvedSet.add(i._id));
+      $('btnAuditUndo').style.display = 'inline-flex';
+      renderPulse();
+      renderAuditList();
+      toast(`已原子修订修复 ${res.fixed || list.length} 处格式问题`);
+    } catch (e) {
+      toast('批量修复失败: ' + e.message);
+    }
+  }
+
+  // Chat & AI Rewrite
+  function appendMsg(role, text, isRewrite = false) {
+    $('pulseCard').classList.add('compact');
+    const div = document.createElement('div');
+    div.className = 'msg ' + role;
+    const body = document.createElement('div');
+    body.className = 'msg-body';
+    body.textContent = text;
+    div.appendChild(body);
+
+    if (role === 'ai') {
+      if (isRewrite) {
+        const tones = document.createElement('div');
+        tones.className = 'tone-row';
+        [
+          ['更强硬', '将上述改写调整为更强硬严谨的商务与法务语气，仅输出改写正文'],
+          ['更委婉', '将上述改写调整为更委婉得体的沟通语气，仅输出改写正文'],
+          ['更简短', '将上述改写压缩精简 30%，保留核心要点，仅输出改写正文'],
+        ].forEach(([lbl, p]) => {
+          const tb = document.createElement('button');
+          tb.className = 'tone-pill';
+          tb.textContent = lbl;
+          tb.onclick = () => runAi(p, body.textContent, true);
+          tones.appendChild(tb);
+        });
+        div.appendChild(tones);
+      }
+
+      const tools = document.createElement('div');
+      tools.className = 'msg-tools';
+
+      const bWrite = document.createElement('button');
+      bWrite.className = 'btn primary sm';
+      bWrite.textContent = '修订写回';
+      bWrite.onclick = async () => {
+        bWrite.disabled = true;
+        try {
+          await api('/office/replace', { text: body.textContent, trackChanges: true });
+          bWrite.textContent = '已写回';
+          const bUndo = document.createElement('button');
+          bUndo.className = 'btn sm';
+          bUndo.textContent = '撤回';
+          bUndo.onclick = async () => {
+            try {
+              await api('/office/undo', { steps: 1 });
+              bUndo.remove();
+              bWrite.disabled = false;
+              bWrite.textContent = '修订写回';
+              toast('已撤回 Word 中的上次写回');
+            } catch (e) { toast('撤回失败: ' + e.message); }
+          };
+          tools.appendChild(bUndo);
+          toast('已以修订模式写回 Word');
+        } catch (e) {
+          toast('写回失败: ' + e.message);
+          bWrite.disabled = false;
+        }
+      };
+
+      const bCom = document.createElement('button');
+      bCom.className = 'btn sm';
+      bCom.textContent = '加批注';
+      bCom.onclick = async () => {
+        try {
+          await api('/office/comment', { quote: state.selection.slice(0, 30), comment: body.textContent });
+          toast('已插入批注');
+        } catch (e) { toast('批注失败: ' + e.message); }
+      };
+
+      const bCopy = document.createElement('button');
+      bCopy.className = 'btn sm';
+      bCopy.textContent = '复制';
+      bCopy.onclick = () => {
+        navigator.clipboard.writeText(body.textContent).then(() => toast('已复制'));
+      };
+
+      tools.appendChild(bWrite);
+      tools.appendChild(bCom);
+      tools.appendChild(bCopy);
+      div.appendChild(tools);
+    }
+
+    $('chatList').appendChild(div);
+    $('workScroll').scrollTop = $('workScroll').scrollHeight;
+    return body;
+  }
+
+  async function runAi(promptText, sourceText = '', isRewrite = false) {
+    if (state.busy) return;
+    state.busy = true;
+    const src = sourceText || state.selection;
+    appendMsg('user', promptText);
+    const aiBody = appendMsg('ai', '思考中...', isRewrite);
+
+    try {
+      const useAgent = state.mode === 'agent' || (state.mode === 'auto' && !src && /全[文表]|第\d+段|核对|统计|汇总/.test(promptText));
+      if (useAgent) {
+        const res = await api('/agent/turn', {
+          prompt: promptText,
+          docName: state.docName,
+          selection: src,
+        });
+        aiBody.textContent = res.reply || res.text || '已完成';
+      } else {
+        const res = await api('/ai', {
+          task: isRewrite ? 'rewrite' : 'custom',
+          prompt: promptText,
+          text: src,
+          lang: 'zh-CN',
+          doc_outline: state.docName,
+          use_refs: false,
+        });
+        aiBody.textContent = res.text || '无返回内容';
+      }
+      $('workScroll').scrollTop = $('workScroll').scrollHeight;
+    } catch (e) {
+      aiBody.textContent = '执行失败: ' + e.message;
+    } finally {
+      state.busy = false;
+    }
+  }
+
+  // Settings drawer
+  async function openSettings() {
+    $('drawerMask').classList.add('open');
+    $('settingsDrawer').classList.add('open');
+    try {
+      const [cfg, auto, health] = await Promise.all([
+        api('/config'),
+        api('/autostart'),
+        api('/health'),
+      ]);
+      const cloud = cfg.cloud || {};
+      $('cfgBaseUrl').value = cloud.base_url || '';
+      $('cfgModel').value = cloud.model || '';
+      $('cfgVision').value = cloud.vision_model || '';
+      $('cfgKey').value = cloud.api_key || '';
+      renderAutostartBtn(!!auto.enabled);
+      $('verFoot').textContent = `WPS AI Kit v${health.version || '4.0.0'} · ${health.nativeWebview ? 'Native WebView2' : 'Companion'}`;
     } catch (_) {}
   }
 
-  function switchTab(name) {
-    document.querySelectorAll('.seg-tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === name));
-    document.querySelectorAll('.pane').forEach((p) => p.classList.toggle('active', p.id === 'pane-' + name));
-    if (name === 'settings') loadSettings();
+  function closeSettings() {
+    $('drawerMask').classList.remove('open');
+    $('settingsDrawer').classList.remove('open');
   }
 
-  document.querySelectorAll('.seg-tab').forEach((btn) => {
-    btn.addEventListener('click', () => switchTab(btn.dataset.tab));
-  });
+  function renderAutostartBtn(enabled) {
+    const b = $('btnAutostart');
+    b.textContent = enabled ? '已开启' : '未开启';
+    b.className = enabled ? 'btn ok sm' : 'btn sm';
+  }
 
-  document.querySelectorAll('.mode-pill').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      execMode = btn.dataset.mode;
-      document.querySelectorAll('.mode-pill').forEach((b) => b.classList.toggle('active', b === btn));
+  // Bind all UI events
+  function initEvents() {
+    // Native frameless drag
+    $('dragArea').addEventListener('mousedown', (e) => {
+      if (e.button !== 0) return;
+      if (!postNative('drag')) {
+        api('/office/drag', {}).catch(() => {});
+      }
     });
-  });
 
-  $('selPillHead').addEventListener('click', (e) => {
-    if (e.target.id === 'btnSyncSel') return;
-    $('selPill').classList.toggle('expanded');
-  });
-  $('selInput').addEventListener('input', () => {
-    selUserEdited = true;
-    updateSelPreview();
-  });
-  $('btnSyncSel').addEventListener('click', () => {
-    selUserEdited = false;
-    $('selInput').value = lastStatus.selectionText || '';
-    updateSelPreview();
-    toast('已同步选区');
-  });
-
-  // Topbar controls
-  $('btnDock').addEventListener('click', async () => {
-    try {
-      const r = await api('/office/dock', 'POST', {});
-      toast(r.docked ? '已贴边吸附到 Office 右侧' : '未检测到可吸附窗口');
-    } catch (e) { toast('贴边失败: ' + e.message); }
-  });
-
-  $('btnPin').addEventListener('click', async () => {
-    const next = pinMode === 'smart' ? 'always' : pinMode === 'always' ? 'off' : 'smart';
-    try {
-      const r = await api('/office/pin', 'POST', { mode: next });
-      pinMode = r.mode || next;
-      renderPinBtn();
-      toast(pinMode === 'smart' ? '智能置顶（切走 Office 自动退后）' : pinMode === 'always' ? '全局置顶' : '已取消置顶');
-    } catch (e) { toast('置顶失败: ' + e.message); }
-  });
-
-  async function hideSelf() {
-    try { await api('/office/hide', 'POST', {}); } catch (_) {}
-  }
-  $('btnHide').addEventListener('click', hideSelf);
-
-  // Streaming Rewrite Card
-  async function writeBackText(text, trackChanges) {
-    if (!text || !text.trim()) { toast('没有可写回内容'); return; }
-    try {
-      const r = await api('/office/replace', 'POST', { text, trackChanges });
-      toast((r.tracked || r.trackChanges) ? '已按修订模式写回' : '已写回文档');
-      selUserEdited = false;
-    } catch (e) { toast('写回失败: ' + e.message); }
-  }
-
-  async function runStreamRewrite(prompt, title) {
-    const srcText = $('selInput').value.trim();
-    if (!srcText) {
-      toast('请先在文档中选中一段文字');
-      $('selPill').classList.add('expanded');
-      $('selInput').focus();
-      return;
-    }
-
-    const t0 = performance.now();
-    const card = document.createElement('div');
-    card.className = 'result-card';
-    card.innerHTML =
-      '<div class="result-head"><span class="r-title">' + escapeHtml(title || 'AI 改写') + '</span>' +
-      '<div class="row"><label style="display:flex;align-items:center;gap:3px;cursor:pointer"><input type="checkbox" class="r-diff" checked /> Diff</label>' +
-      '<span class="r-time">生成中...</span></div></div>' +
-      '<div class="result-body"></div>' +
-      '<div class="result-actions">' +
-      '<button class="btn primary r-track" style="flex:1">修订写回 (Ctrl+Enter)</button>' +
-      '<button class="btn r-direct">替换</button>' +
-      '<button class="btn r-cmt">批注</button>' +
-      '<button class="btn r-copy">复制</button>' +
-      '</div>';
-    $('feed').appendChild(card);
-    scrollFeed();
-
-    const bodyEl = card.querySelector('.result-body');
-    const timeEl = card.querySelector('.r-time');
-    const diffChk = card.querySelector('.r-diff');
-    let output = '';
-
-    const refreshView = () => {
-      if (diffChk.checked && srcText && output) bodyEl.innerHTML = renderDiffHtml(srcText, output);
-      else bodyEl.textContent = output;
+    $('btnDock').onclick = () => {
+      if (!postNative('dock')) api('/office/dock', {}).catch(() => {});
+      toast('已贴边吸附');
     };
-    diffChk.addEventListener('change', refreshView);
-    card.querySelector('.r-track').addEventListener('click', () => writeBackText(output, true));
-    card.querySelector('.r-direct').addEventListener('click', () => writeBackText(output, false));
-    card.querySelector('.r-cmt').addEventListener('click', async () => {
-      if (!output.trim()) return;
+
+    $('btnPin').onclick = async () => {
       try {
-        const r = await api('/office/comments', 'POST', { comments: [{ quote: srcText.slice(0, 60), comment: output.trim() }] });
-        toast('已写入 ' + (r.added || 0) + ' 条批注');
-      } catch (e) { toast('批注失败: ' + e.message); }
-    });
-    card.querySelector('.r-copy').addEventListener('click', async () => {
-      if (!output) return;
-      await navigator.clipboard.writeText(output);
-      toast('已复制');
+        const res = await api('/office/pin', {});
+        state.pinMode = res.mode || 'smart';
+        renderPin();
+        toast(state.pinMode === 'always' ? '已常驻置顶' : (state.pinMode === 'smart' ? '已切换智能置顶' : '已取消置顶'));
+      } catch (_) {}
+    };
+
+    $('btnHide').onclick = () => {
+      if (!postNative('hide')) api('/office/hide', {}).catch(() => {});
+    };
+
+    $('btnSettings').onclick = openSettings;
+    $('btnCloseSettings').onclick = closeSettings;
+    $('drawerMask').onclick = closeSettings;
+
+    // 2-mode switcher
+    document.querySelectorAll('.seg-btn').forEach((b) => {
+      b.onclick = () => switchView(b.dataset.view);
     });
 
-    if (currentAbort) currentAbort.abort();
-    currentAbort = new AbortController();
-    $('btnStop').style.display = 'inline-block';
-    $('btnSend').disabled = true;
+    // Selection & Pulse buttons
+    $('btnSyncSel').onclick = () => syncOfficeStatus(false).then(() => toast('已同步选区'));
+    $('btnPulseRefresh').onclick = () => runAudit(false);
+    $('btnRescan').onclick = () => runAudit(false);
 
-    try {
-      const resp = await fetch(BASE + '/ai/stream', {
-        method: 'POST',
-        signal: currentAbort.signal,
-        headers: { 'Content-Type': 'application/json', 'x-wps-token': TOKEN },
-        body: JSON.stringify({
-          task: 'custom',
-          prompt,
-          text: srcText,
-          docOutline: lastStatus.docName || '',
-        }),
-      });
-      if (!resp.ok) throw new Error('HTTP ' + resp.status);
-      const reader = resp.body.getReader();
-      const decoder = new TextDecoder('utf-8');
-      let buf = '';
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        buf += decoder.decode(value, { stream: true });
-        const lines = buf.split('\n');
-        buf = lines.pop() || '';
-        for (const line of lines) {
-          const trimmed = line.trim();
-          if (!trimmed.startsWith('data:')) continue;
-          const payload = trimmed.slice(5).trim();
-          if (payload === '[DONE]') continue;
+    // Quick action chips
+    document.querySelectorAll('.q-chip').forEach((b) => {
+      b.onclick = async () => {
+        const act = b.dataset.act;
+        if (act === 'audit') {
+          switchView('audit');
+          runAudit(false);
+          return;
+        }
+        if (act === 'ocr') {
           try {
-            const obj = JSON.parse(payload);
-            if (obj.delta) {
-              output += obj.delta;
-              bodyEl.textContent = output;
-              scrollFeed();
-            } else if (obj.error) {
-              throw new Error(obj.error);
-            }
-          } catch (e) {
-            if (e.message && !e.message.includes('JSON')) throw e;
-          }
+            const r = await api('/ocr/clipboard', {});
+            appendMsg('ai', r.text || '剪贴板未检测到图片文字', false);
+          } catch (e) { toast('OCR 失败: ' + e.message); }
+          return;
         }
-      }
-      lastRewriteText = output;
-      refreshView();
-      timeEl.textContent = ((performance.now() - t0) / 1000).toFixed(1) + 's';
-    } catch (e) {
-      if (e.name === 'AbortError') timeEl.textContent = '已停止';
-      else {
-        bodyEl.textContent = '失败: ' + e.message;
-        timeEl.textContent = '错误';
-      }
-    } finally {
-      currentAbort = null;
-      $('btnStop').style.display = 'none';
-      $('btnSend').disabled = false;
-      scrollFeed();
-    }
-  }
-
-  $('btnStop').addEventListener('click', () => {
-    if (currentAbort) currentAbort.abort();
-  });
-
-  // Clipboard OCR directly into Feed Card
-  async function runClipboardOcr() {
-    toast('正在识别剪贴板图片...');
-    try {
-      const r = await api('/ocrclip', 'POST', {});
-      const txt = (r.text || '').trim();
-      if (!txt) { toast('未识别到文字'); return; }
-      lastRewriteText = txt;
-      const card = document.createElement('div');
-      card.className = 'result-card';
-      card.innerHTML =
-        '<div class="result-head"><span>WinRT 剪贴板 OCR</span><span>0ms 本地识别</span></div>' +
-        '<div class="result-body">' + escapeHtml(txt) + '</div>' +
-        '<div class="result-actions">' +
-        '<button class="btn ok r-ins" style="flex:1">写入当前选区</button>' +
-        '<button class="btn r-cp">复制</button>' +
-        '</div>';
-      card.querySelector('.r-ins').addEventListener('click', () => writeBackText(txt, false));
-      card.querySelector('.r-cp').addEventListener('click', async () => {
-        await navigator.clipboard.writeText(txt);
-        toast('已复制');
-      });
-      $('feed').appendChild(card);
-      scrollFeed();
-    } catch (e) { toast('OCR 失败: ' + e.message); }
-  }
-
-  // 11-Tool COM Agent
-  const AGENT_TOOLS = [
-    { type: 'function', function: { name: 'get_office_status', description: '获取当前活动 Office/WPS 文档状态、文件名、保护状态与选区文字', parameters: { type: 'object', properties: {} } } },
-    { type: 'function', function: { name: 'run_deterministic_audit', description: '对当前活动 Word 文档执行 0ms 本地确定性体检', parameters: { type: 'object', properties: {} } } },
-    { type: 'function', function: { name: 'read_paragraphs', description: '分页或按关键词读取当前 Word 文档段落', parameters: { type: 'object', properties: { start: { type: 'integer' }, limit: { type: 'integer' }, keyword: { type: 'string' } } } } },
-    { type: 'function', function: { name: 'replace_selection', description: '替换当前 Word/Excel/PPT 选区文字，支持 Word 修订模式', parameters: { type: 'object', properties: { text: { type: 'string' }, trackChanges: { type: 'boolean' } }, required: ['text'] } } },
-    { type: 'function', function: { name: 'add_comments', description: '向当前 Word 文档批量插入定位批注', parameters: { type: 'object', properties: { comments: { type: 'array', items: { type: 'object', properties: { quote: { type: 'string' }, comment: { type: 'string' } }, required: ['comment'] } } }, required: ['comments'] } } },
-    { type: 'function', function: { name: 'read_table', description: '读取当前 Word 文档指定编号（从 1 开始）的表格', parameters: { type: 'object', properties: { tableIndex: { type: 'integer' } }, required: ['tableIndex'] } } },
-    { type: 'function', function: { name: 'insert_table', description: '在当前 Word 光标处插入二维数组表格', parameters: { type: 'object', properties: { rows: { type: 'array', items: { type: 'array', items: { type: 'string' } } } }, required: ['rows'] } } },
-    { type: 'function', function: { name: 'excel_read_selection', description: '读取当前 Excel 活动工作表的选中单元格二维数据', parameters: { type: 'object', properties: {} } } },
-    { type: 'function', function: { name: 'excel_set_formula', description: '向当前 Excel 指定单元格写入公式或值', parameters: { type: 'object', properties: { cell: { type: 'string' }, formula: { type: 'string' } }, required: ['cell', 'formula'] } } },
-    { type: 'function', function: { name: 'ppt_read_slide', description: '读取当前 PowerPoint 幻灯片的全部文本和演讲稿备注', parameters: { type: 'object', properties: {} } } },
-    { type: 'function', function: { name: 'ppt_set_notes', description: '向当前 PowerPoint 幻灯片写入演讲稿备注', parameters: { type: 'object', properties: { notes: { type: 'string' } }, required: ['notes'] } } },
-  ];
-
-  async function execAgentTool(name, args) {
-    if (name === 'get_office_status') return await api('/office/status');
-    if (name === 'run_deterministic_audit') return await api('/office/audit', 'POST', {});
-    if (name === 'read_paragraphs') return await api('/office/paragraphs', 'POST', args || {});
-    if (name === 'replace_selection') return await api('/office/replace', 'POST', { text: args.text || '', trackChanges: args.trackChanges !== false });
-    if (name === 'add_comments') return await api('/office/comments', 'POST', { comments: args.comments || [] });
-    if (name === 'read_table') return await api('/office/table', 'POST', { tableIndex: args.tableIndex || 1 });
-    if (name === 'insert_table') return await api('/office/insert-table', 'POST', { rows: args.rows || [] });
-    if (name === 'excel_read_selection') return await api('/office/excel/read', 'POST', {});
-    if (name === 'excel_set_formula') return await api('/office/excel/formula', 'POST', { cell: args.cell || '', formula: args.formula || '' });
-    if (name === 'ppt_read_slide') return await api('/office/ppt/slide');
-    if (name === 'ppt_set_notes') return await api('/office/ppt/notes', 'POST', { notes: args.notes || '' });
-    return { error: 'unknown tool: ' + name };
-  }
-
-  function appendFeedNode(cls, text) {
-    const div = document.createElement('div');
-    div.className = cls;
-    div.textContent = text;
-    $('feed').appendChild(div);
-    scrollFeed();
-    return div;
-  }
-
-  async function runAgent(q) {
-    appendFeedNode('msg-user', q);
-    agentHistory.push({ role: 'user', content: q });
-    $('btnSend').disabled = true;
-    try {
-      for (let step = 0; step < 6; step++) {
-        const res = await api('/agent/turn', 'POST', {
-          messages: agentHistory,
-          tools: AGENT_TOOLS,
-          host: lastStatus.host || 'word',
-          context: lastStatus.docName || '',
-        });
-        const msg = res.message || {};
-        const calls = msg.tool_calls || [];
-        if (calls.length > 0) {
-          agentHistory.push(msg);
-          for (const tc of calls) {
-            const fnName = tc.function && tc.function.name;
-            let fnArgs = {};
-            try { fnArgs = JSON.parse((tc.function && tc.function.arguments) || '{}'); } catch (_) {}
-            const badge = appendFeedNode('msg-tool', '⏳ ' + fnName);
-            let toolRes;
-            try {
-              toolRes = await execAgentTool(fnName, fnArgs);
-              badge.textContent = '✓ ' + fnName;
-            } catch (e) {
-              toolRes = { error: e.message };
-              badge.textContent = '✕ ' + fnName + ' · ' + e.message;
-            }
-            agentHistory.push({ role: 'tool', tool_call_id: tc.id, name: fnName, content: JSON.stringify(toolRes) });
-          }
-          continue;
+        await syncOfficeStatus(false);
+        if (!state.selection) {
+          toast('请先在 Word 中选中一段文字');
+          return;
         }
-        const reply = msg.content || res.text || '(完成)';
-        agentHistory.push({ role: 'assistant', content: reply });
-        appendFeedNode('msg-ai', reply);
-        break;
+        const prompts = {
+          polish: '请在不改变原意的前提下，用专业流畅的中文公文/商务风格润色下面段落，仅输出润色后正文',
+          shorten: '请将下面段落精简压缩约 35%，保留全部关键数字与事实，仅输出精简后正文',
+          formal: '请将下面内容改写为严谨规范的合同/制度条款表述，仅输出条款正文',
+          risk: '请以法务审校视角指出下面条款中的潜在风险、模糊权责与修改建议',
+        };
+        runAi(prompts[act] || prompts.polish, state.selection, act !== 'risk');
+      };
+    });
+
+    // Composer mode pills & send
+    document.querySelectorAll('.m-pill').forEach((b) => {
+      b.onclick = () => {
+        state.mode = b.dataset.mode;
+        document.querySelectorAll('.m-pill').forEach((x) => x.classList.toggle('active', x === b));
+      };
+    });
+
+    const input = $('promptInput');
+    const doSend = () => {
+      const q = input.value.trim();
+      if (!q) return;
+      input.value = '';
+      runAi(q, state.selection, state.mode === 'rewrite');
+    };
+    $('btnSend').onclick = doSend;
+    input.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.shiftKey && !e.ctrlKey) {
+        e.preventDefault();
+        doSend();
+      } else if (e.key === 'Enter' && e.ctrlKey) {
+        e.preventDefault();
+        const lastBtn = document.querySelector('#chatList .msg.ai:last-child .btn.primary');
+        if (lastBtn) lastBtn.click();
       }
-    } catch (e) {
-      appendFeedNode('msg-ai', '执行失败: ' + e.message);
-    } finally {
-      $('btnSend').disabled = false;
-    }
-  }
+    });
 
-  function handleSend() {
-    const q = $('cmdInput').value.trim();
-    if (!q) return;
-    $('cmdInput').value = '';
-    $('cmdInput').style.height = 'auto';
-
-    const agentRe = /(体检|批注|表格|公式|ppt|演讲稿|备注|读取|插入|核对|汇总|全文|章节|选区数据)/i;
-    const hasSel = $('selInput').value.trim().length > 0;
-    const useAgent = execMode === 'agent' || (execMode === 'auto' && (agentRe.test(q) || !hasSel));
-    if (useAgent) runAgent(q);
-    else runStreamRewrite(q, q.slice(0, 14));
-  }
-
-  $('btnSend').addEventListener('click', handleSend);
-  $('cmdInput').addEventListener('input', function () {
-    this.style.height = 'auto';
-    this.style.height = Math.min(this.scrollHeight, 96) + 'px';
-  });
-  $('cmdInput').addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' && !e.shiftKey && !e.ctrlKey) {
-      e.preventDefault();
-      handleSend();
-    }
-  });
-
-  // Global Keyboard Shortcuts inside Companion
-  document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') {
-      e.preventDefault();
-      hideSelf();
-    } else if (e.ctrlKey && e.key === 'Enter' && lastRewriteText) {
-      e.preventDefault();
-      writeBackText(lastRewriteText, true);
-    }
-  });
-
-  // Tab 2: Audit & Reference Compare
-  function renderIssues(issues, summaryText) {
-    lastAuditIssues = issues || [];
-    $('auditSummary').textContent = summaryText;
-    $('btnCommentAll').disabled = lastAuditIssues.length === 0;
-    $('auditList').innerHTML = '';
-    if (lastAuditIssues.length === 0) {
-      $('auditList').innerHTML = '<div class="card">未发现异常项</div>';
-      return;
-    }
-    lastAuditIssues.forEach((it, idx) => {
-      const div = document.createElement('div');
-      const sev = (it.severity || 'warn').toLowerCase();
-      const detail = it.message || it.detail || it.suggestion || '';
-      div.className = 'issue ' + (sev === 'high' || sev === 'error' ? 'high' : '');
-      div.innerHTML =
-        '<div class="issue-head"><span>' + escapeHtml(it.title || it.category || ('问题 ' + (idx + 1))) +
-        '</span><button class="btn" style="padding:2px 8px;font-size:11px">批注</button></div>' +
-        (it.quote ? '<div class="issue-quote">' + escapeHtml(it.quote) + '</div>' : '') +
-        '<div>' + escapeHtml(detail) + '</div>' +
-        (it.suggestion && it.suggestion !== detail ? '<div class="issue-sug">建议: ' + escapeHtml(it.suggestion) + '</div>' : '');
-      div.querySelector('button').addEventListener('click', async () => {
-        try {
-          const r = await api('/office/comments', 'POST', {
-            comments: [{ quote: it.quote || '', comment: '[' + (it.category || '审校') + '] ' + detail + (it.suggestion ? ' | 建议: ' + it.suggestion : '') }],
+    // Audit toolbar
+    $('btnBatchFix').onclick = runBatchFix;
+    $('btnToggleRef').onclick = () => $('refDrawer').classList.toggle('open');
+    $('btnPickRef').onclick = async () => {
+      try {
+        const r = await api('/office/pick-file', {});
+        if (r.ok && r.path) $('refPath').value = r.path;
+      } catch (e) { toast('选择文件失败: ' + e.message); }
+    };
+    $('btnRunCompare').onclick = async () => {
+      const refPath = $('refPath').value.trim();
+      const refText = $('refText').value.trim();
+      if (!refPath && !refText) { toast('请先拖入文件、选择文件或粘贴条款'); return; }
+      const btn = $('btnRunCompare');
+      btn.disabled = true;
+      btn.textContent = 'AI 逐条比对中...';
+      try {
+        const res = await api('/office/compare-ref', { refPath, refText });
+        const diffs = Array.isArray(res.issues) ? res.issues : [];
+        const baseId = state.issues.length;
+        diffs.forEach((d, i) => {
+          state.issues.unshift({
+            ...d,
+            category: 'diff',
+            categoryLabel: '范本差异',
+            kind: 'data',
+            paragraphIndex: d.paragraphIndex || 0,
+            context: d.quote || '',
+            _id: baseId + i,
           });
-          toast('已写入 ' + (r.added || 0) + ' 条批注');
-        } catch (e) { toast('批注失败: ' + e.message); }
-      });
-      $('auditList').appendChild(div);
+        });
+        $('refDrawer').classList.remove('open');
+        renderPulse();
+        renderAuditList();
+        toast(`比对完成，新增 ${diffs.length} 项差异`);
+      } catch (e) {
+        toast('比对失败: ' + e.message);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'AI 逐条比对并加入审校清单';
+      }
+    };
+
+    $('btnCommentAll').onclick = async () => {
+      const rem = remainingIssues();
+      if (rem.length === 0) { toast('没有待批注项'); return; }
+      let ok = 0;
+      for (const it of rem.slice(0, 20)) {
+        try {
+          await api('/office/comment', {
+            quote: it.quote || '',
+            comment: `[${it.categoryLabel || it.category}] ${it.message}`,
+          });
+          ok++;
+        } catch (_) {}
+      }
+      toast(`已写入 ${ok} 条批注`);
+    };
+
+    $('btnAuditUndo').onclick = async () => {
+      try {
+        await api('/office/undo', { steps: 1 });
+        toast('已撤回 Word 中的上次修复');
+        runAudit(true);
+      } catch (e) { toast('撤回失败: ' + e.message); }
+    };
+
+    // Settings actions
+    $('btnAutostart').onclick = async () => {
+      try {
+        const r = await api('/autostart', {});
+        renderAutostartBtn(!!r.enabled);
+        toast(r.enabled ? '已开启开机自启' : '已关闭开机自启');
+      } catch (e) { toast('设置失败: ' + e.message); }
+    };
+
+    $('btnSaveCfg').onclick = async () => {
+      try {
+        const cur = await api('/config');
+        cur.provider = 'cloud';
+        cur.cloud = {
+          ...(cur.cloud || {}),
+          base_url: $('cfgBaseUrl').value.trim(),
+          model: $('cfgModel').value.trim(),
+          vision_model: $('cfgVision').value.trim(),
+          api_key: $('cfgKey').value.trim(),
+        };
+        await api('/config', cur);
+        $('cfgStatus').textContent = '已保存并热生效';
+        toast('配置已热生效');
+      } catch (e) { $('cfgStatus').textContent = '保存失败: ' + e.message; }
+    };
+
+    $('btnTestCfg').onclick = async () => {
+      $('cfgStatus').textContent = '测试连接中...';
+      try {
+        const r = await api('/ai/test', {});
+        $('cfgStatus').textContent = r.ok ? `连接正常 (${r.latencyMs || 0}ms)` : (r.error || '连接失败');
+      } catch (e) { $('cfgStatus').textContent = '连接失败: ' + e.message; }
+    };
+
+    // Global Esc: close drawer if open, otherwise hide window
+    window.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        if ($('settingsDrawer').classList.contains('open')) {
+          closeSettings();
+        } else if (!postNative('hide')) {
+          api('/office/hide', {}).catch(() => {});
+        }
+      }
     });
   }
 
-  $('btnRunAudit').addEventListener('click', async () => {
-    $('btnRunAudit').disabled = true;
-    $('auditSummary').textContent = '0ms 规则扫描中...';
-    try {
-      const res = await api('/office/audit', 'POST', {});
-      const issues = res.issues || [];
-      renderIssues(issues, (res.docName || '当前文档') + ' · 共 ' + issues.length + ' 项 (高危 ' + (res.errorCount || 0) + ')');
-    } catch (e) { $('auditSummary').textContent = '扫描失败: ' + e.message; }
-    finally { $('btnRunAudit').disabled = false; }
-  });
-
-  $('btnPickRef').addEventListener('click', async () => {
-    $('btnPickRef').disabled = true;
-    try {
-      const r = await api('/office/pick-file', 'POST', {});
-      if (r.ok && r.path) {
-        $('refPathInput').value = r.path;
-        toast('已选定范本文件');
-      }
-    } catch (e) { toast('打开文件框失败: ' + e.message); }
-    finally { $('btnPickRef').disabled = false; }
-  });
-
-  $('btnCompareRef').addEventListener('click', async () => {
-    const refPath = $('refPathInput').value.trim();
-    const refText = $('refTextInput').value.trim();
-    if (!refPath && !refText) { toast('请先选择范本文件或粘贴条款'); return; }
-    $('btnCompareRef').disabled = true;
-    $('auditSummary').textContent = 'AI 正在逐条比对...';
-    try {
-      const res = await api('/office/compare-ref', 'POST', { refPath, refText });
-      const issues = Array.isArray(res.issues) ? res.issues : [];
-      renderIssues(issues, '比对完成 · ' + (res.refName || '范本') + ' · 共 ' + issues.length + ' 处差异');
-    } catch (e) { $('auditSummary').textContent = '比对失败: ' + e.message; }
-    finally { $('btnCompareRef').disabled = false; }
-  });
-
-  $('btnCommentAll').addEventListener('click', async () => {
-    if (!lastAuditIssues.length) return;
-    $('btnCommentAll').disabled = true;
-    try {
-      const payload = lastAuditIssues.slice(0, 30).map((it) => {
-        const detail = it.message || it.detail || it.suggestion || '';
-        return { quote: it.quote || '', comment: '[' + (it.category || '审校') + '] ' + detail + (it.suggestion ? ' | 建议: ' + it.suggestion : '') };
-      });
-      const r = await api('/office/comments', 'POST', { comments: payload });
-      toast('已批量写入 ' + (r.added || 0) + ' 条批注');
-    } catch (e) { toast('批量批注失败: ' + e.message); }
-    finally { $('btnCommentAll').disabled = false; }
-  });
-
-  // Tab 3: Settings
-  async function loadSettings() {
-    try {
-      const [asRes, cfg] = await Promise.all([api('/autostart'), api('/config')]);
-      autoStartEnabled = !!asRes.enabled;
-      $('btnAutoStart').textContent = autoStartEnabled ? '已开启' : '未开启';
-      $('btnAutoStart').classList.toggle('ok', autoStartEnabled);
-      loadedConfig = cfg;
-      const o = cfg.openai || {};
-      $('cfgBaseUrl').value = o.baseUrl || '';
-      $('cfgModel').value = o.model || '';
-      $('cfgVision').value = o.visionModel || '';
-      $('cfgKey').value = o.apiKey || '';
-    } catch (e) { $('cfgStatus').textContent = '加载失败: ' + e.message; }
-  }
-
-  $('btnAutoStart').addEventListener('click', async () => {
-    try {
-      const r = await api('/autostart', 'POST', { enabled: !autoStartEnabled });
-      autoStartEnabled = !!r.enabled;
-      $('btnAutoStart').textContent = autoStartEnabled ? '已开启' : '未开启';
-      $('btnAutoStart').classList.toggle('ok', autoStartEnabled);
-      toast(autoStartEnabled ? '已开启开机自启' : '已关闭开机自启');
-    } catch (e) { toast('切换失败: ' + e.message); }
-  });
-
-  $('btnSaveCfg').addEventListener('click', async () => {
-    if (!loadedConfig) return;
-    loadedConfig.openai = loadedConfig.openai || {};
-    loadedConfig.openai.baseUrl = $('cfgBaseUrl').value.trim();
-    loadedConfig.openai.model = $('cfgModel').value.trim();
-    loadedConfig.openai.visionModel = $('cfgVision').value.trim();
-    loadedConfig.openai.apiKey = $('cfgKey').value.trim();
-    try {
-      await api('/config', 'POST', loadedConfig);
-      $('cfgStatus').textContent = '配置已保存并热生效';
-      toast('配置已保存');
-    } catch (e) { $('cfgStatus').textContent = '保存失败: ' + e.message; }
-  });
-
-  $('btnTestCfg').addEventListener('click', async () => {
-    $('cfgStatus').textContent = '测试连接中...';
-    try {
-      const r = await api('/test-ai', 'POST', {});
-      $('cfgStatus').textContent = '连接正常 · ' + (r.model || '') + ' (' + (r.elapsedMs || 0) + 'ms)';
-    } catch (e) { $('cfgStatus').textContent = '连接失败: ' + e.message; }
-  });
-
-  renderHostActions('word');
-  syncPinState();
-  pollStatus();
-  setInterval(pollStatus, 700);
+  // Boot
+  initEvents();
+  api('/office/pin').then((r) => { state.pinMode = r.mode || 'smart'; renderPin(); }).catch(() => {});
+  syncOfficeStatus(true);
+  setInterval(() => syncOfficeStatus(false), 1800);
 })();

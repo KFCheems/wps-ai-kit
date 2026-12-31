@@ -11,6 +11,7 @@ mod purify;
 mod rag;
 mod tls;
 mod tray;
+mod webview;
 mod workspace;
 
 use ai::{llama_health, now_secs, run_agent_turn, run_ai_stream, run_ai_sync, run_vision, stop_llama, test_ai_connection, AgentTurnReq, AiReq, LlamaState};
@@ -199,6 +200,7 @@ fn handle_request(mut req: Request, state: Arc<AppState>) {
                 "wpsRunning": wps_active,
                 "httpsReady": state.https_ready,
                 "httpsPort": state.https_port,
+                "nativeWebview": webview::is_ready(),
                 "refCount": ref_count,
                 "idleUnloadMinutes": cfg.idle_unload_minutes,
                 "pid": std::process::id()
@@ -832,6 +834,52 @@ fn handle_request(mut req: Request, state: Arc<AppState>) {
                 Err(e) => respond_json(req, &origin, 500, json!({ "error": e })),
             }
         }
+        (Method::Post, "/office/jump") => {
+            let body = read_json_body(&mut req).unwrap_or_else(|_| json!({}));
+            let para_idx = body["paragraphIndex"].as_i64().unwrap_or(0) as i32;
+            let table_idx = body["tableIndex"].as_i64().unwrap_or(0) as i32;
+            let quote = body["quote"].as_str().unwrap_or("");
+            match office_com::office_jump(para_idx, quote, table_idx) {
+                Ok(v) => respond_json(req, &origin, 200, v),
+                Err(e) => respond_json(req, &origin, 500, json!({ "error": e })),
+            }
+        }
+        (Method::Post, "/office/fix") => {
+            let body = read_json_body(&mut req).unwrap_or_else(|_| json!({}));
+            let para_idx = body["paragraphIndex"].as_i64().unwrap_or(0) as i32;
+            let quote = body["quote"].as_str().or_else(|| body["find"].as_str()).unwrap_or("");
+            let replacement = body["replacement"].as_str().or_else(|| body["replace"].as_str()).unwrap_or("");
+            let track = body["trackChanges"].as_bool().unwrap_or(true);
+            match office_com::office_inline_fix(para_idx, quote, replacement, track) {
+                Ok(v) => respond_json(req, &origin, 200, v),
+                Err(e) => respond_json(req, &origin, 500, json!({ "error": e })),
+            }
+        }
+        (Method::Post, "/office/batch-fix") => {
+            let body = read_json_body(&mut req).unwrap_or_else(|_| json!({}));
+            let track = body["trackChanges"].as_bool().unwrap_or(true);
+            let items: Vec<Value> = body["items"]
+                .as_array()
+                .or_else(|| body["fixes"].as_array())
+                .cloned()
+                .unwrap_or_default();
+            match office_com::office_batch_fix(&items, track) {
+                Ok(v) => respond_json(req, &origin, 200, v),
+                Err(e) => respond_json(req, &origin, 500, json!({ "error": e })),
+            }
+        }
+        (Method::Post, "/office/undo") => {
+            let body = read_json_body(&mut req).unwrap_or_else(|_| json!({}));
+            let steps = body["steps"].as_i64().or_else(|| body["times"].as_i64()).unwrap_or(1) as i32;
+            match office_com::office_undo(steps) {
+                Ok(v) => respond_json(req, &origin, 200, v),
+                Err(e) => respond_json(req, &origin, 500, json!({ "error": e })),
+            }
+        }
+        (Method::Post, "/office/drag") => {
+            let ok = webview::start_drag();
+            respond_json(req, &origin, 200, json!({ "ok": ok }));
+        }
         (Method::Post, "/office/open-ui") => {
             let c = load_config(&state.root_dir);
             tray::open_companion_ui(c.port);
@@ -937,6 +985,9 @@ fn main() {
         ws: Mutex::new(WorkspaceState::default()),
     });
 
+    // Spawn pure-Rust native frameless WebView2 sidebar (pre-warmed hidden for <1ms Alt+K)
+    webview::spawn_native_companion(cfg.port, root_dir.clone());
+
     // Native Win32 system tray icon + right-click menu + Alt+K companion hotkey
     {
         let st_u = Arc::clone(&state);
@@ -953,6 +1004,7 @@ fn main() {
             Arc::new(move || {
                 let c = load_config(&st_e.root_dir);
                 stop_llama(&st_e.llama, c.local.llama_port);
+                webview::quit();
                 tray::remove_tray_icon();
                 std::process::exit(0);
             }),

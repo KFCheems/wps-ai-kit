@@ -170,6 +170,14 @@ pub fn find_companion_hwnd() -> Option<windows::Win32::Foundation::HWND> {
     use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowTextW, IsWindow};
 
+    let native = crate::webview::native_hwnd();
+    if native != 0 {
+        let h = HWND(native as *mut core::ffi::c_void);
+        if unsafe { IsWindow(h).as_bool() } {
+            return Some(h);
+        }
+    }
+
     let cached = COMPANION_HWND.load(Ordering::SeqCst);
     if cached != 0 {
         let h = HWND(cached as *mut core::ffi::c_void);
@@ -369,6 +377,9 @@ pub fn dock_companion_to_office() -> bool {
 
 #[cfg(windows)]
 pub fn hide_companion_ui() -> bool {
+    if crate::webview::is_ready() {
+        return crate::webview::hide();
+    }
     use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
     if let Some(hwnd) = find_companion_hwnd() {
         unsafe {
@@ -385,6 +396,10 @@ pub fn hide_companion_ui() -> bool {
 }
 
 pub fn toggle_companion_ui(port: u16) {
+    if crate::webview::is_ready() {
+        let _ = crate::webview::toggle();
+        return;
+    }
     #[cfg(windows)]
     if let Some(hwnd) = find_companion_hwnd() {
         use windows::Win32::UI::WindowsAndMessaging::{
@@ -409,6 +424,10 @@ pub fn toggle_companion_ui(port: u16) {
 }
 
 pub fn open_companion_ui(port: u16) {
+    if crate::webview::is_ready() {
+        let _ = crate::webview::show();
+        return;
+    }
     #[cfg(windows)]
     if let Some(hwnd) = find_companion_hwnd() {
         use windows::Win32::UI::WindowsAndMessaging::{
@@ -734,7 +753,7 @@ pub fn spawn_tray(
         let _ = RegisterHotKey(hwnd, HOTKEY_COMPANION, MOD_ALT | MOD_NOREPEAT, VK_K);
 
         let mut tip = [0u16; 128];
-        let tip_w = to_wide("wps-ai-kit v3.5 (Alt+K 秒呼/秒隐)");
+        let tip_w = to_wide("wps-ai-kit v4.0 (Alt+K 秒呼/秒隐)");
         let copy_len = tip_w.len().min(127);
         tip[..copy_len].copy_from_slice(&tip_w[..copy_len]);
 
