@@ -3,6 +3,7 @@
 mod ai;
 mod audit;
 mod config;
+mod doc_index;
 mod ocr;
 mod office_com;
 mod presets;
@@ -42,6 +43,7 @@ struct AppState {
     llama: Arc<Mutex<LlamaState>>,
     refs: Mutex<Vec<RefDoc>>,
     ws: Mutex<WorkspaceState>,
+    active_index: Mutex<Option<doc_index::DocIndex>>,
 }
 
 fn resolve_root_dir() -> PathBuf {
@@ -771,24 +773,32 @@ fn handle_request(mut req: Request, state: Arc<AppState>) {
                 respond_json(req, &origin, 400, json!({ "error": "请先提供参考范本路径或粘贴范本内容" }));
                 return;
             }
-            let doc_res = match office_com::office_read_paragraphs(1, 200, "") {
-                Ok(v) => v,
-                Err(e) => {
-                    respond_json(req, &origin, 500, json!({ "error": e }));
-                    return;
-                }
+            let (doc_name, doc_clip) = if let Ok(idx) = office_com::office_build_active_index() {
+                let dname = idx.doc_name.clone();
+                let grounded = idx.build_grounded_context(&ref_text.chars().take(600).collect::<String>(), 5500);
+                let ctx_str = grounded["context"].as_str().unwrap_or("").to_string();
+                *state.active_index.lock().unwrap() = Some(idx);
+                (dname, ctx_str)
+            } else {
+                let doc_res = match office_com::office_read_paragraphs(1, 200, "") {
+                    Ok(v) => v,
+                    Err(e) => {
+                        respond_json(req, &origin, 500, json!({ "error": e }));
+                        return;
+                    }
+                };
+                let dname = doc_res["docName"].as_str().unwrap_or("当前文档").to_string();
+                let doc_text: String = doc_res["paragraphs"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|p| p["text"].as_str())
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    })
+                    .unwrap_or_default();
+                (dname, doc_text.chars().take(6500).collect())
             };
-            let doc_name = doc_res["docName"].as_str().unwrap_or("当前文档").to_string();
-            let doc_text: String = doc_res["paragraphs"]
-                .as_array()
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|p| p["text"].as_str())
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                })
-                .unwrap_or_default();
-            let doc_clip: String = doc_text.chars().take(6500).collect();
             let ref_clip: String = ref_text.chars().take(6500).collect();
             let ai_req = AiReq {
                 task: "custom".into(),
@@ -832,6 +842,60 @@ fn handle_request(mut req: Request, state: Arc<AppState>) {
                     );
                 }
                 Err(e) => respond_json(req, &origin, 500, json!({ "error": e })),
+            }
+        }
+        (Method::Post, "/office/index/build") => {
+            let body = read_json_body(&mut req).unwrap_or_else(|_| json!({}));
+            let path_str = body["path"].as_str().unwrap_or("").trim();
+            let built = if !path_str.is_empty() {
+                doc_index::DocIndex::from_docx_path(Path::new(path_str))
+            } else {
+                office_com::office_build_active_index()
+            };
+            match built {
+                Ok(idx) => {
+                    let summary = idx.summary_json();
+                    let skeleton = idx.build_skeleton(1200);
+                    *state.active_index.lock().unwrap() = Some(idx);
+                    respond_json(req, &origin, 200, json!({ "ok": true, "summary": summary, "skeleton": skeleton }));
+                }
+                Err(e) => respond_json(req, &origin, 500, json!({ "error": e })),
+            }
+        }
+        (Method::Post, "/office/index/search") => {
+            let body = read_json_body(&mut req).unwrap_or_else(|_| json!({}));
+            let query = body["query"].as_str().unwrap_or("");
+            let top_k = body["topK"].as_u64().unwrap_or(8) as usize;
+            let mut guard = state.active_index.lock().unwrap();
+            if guard.is_none() {
+                if let Ok(idx) = office_com::office_build_active_index() {
+                    *guard = Some(idx);
+                }
+            }
+            match guard.as_ref() {
+                Some(idx) => {
+                    let hits = idx.search(query, top_k);
+                    respond_json(req, &origin, 200, json!({ "ok": true, "docName": idx.doc_name, "hits": hits }));
+                }
+                None => respond_json(req, &origin, 400, json!({ "error": "尚未建立文档索引，请先调用 /office/index/build" })),
+            }
+        }
+        (Method::Post, "/office/index/context") => {
+            let body = read_json_body(&mut req).unwrap_or_else(|_| json!({}));
+            let query = body["query"].as_str().unwrap_or("");
+            let max_chars = body["maxChars"].as_u64().unwrap_or(2800) as usize;
+            let mut guard = state.active_index.lock().unwrap();
+            if guard.is_none() {
+                if let Ok(idx) = office_com::office_build_active_index() {
+                    *guard = Some(idx);
+                }
+            }
+            match guard.as_ref() {
+                Some(idx) => {
+                    let ctx = idx.build_grounded_context(query, max_chars);
+                    respond_json(req, &origin, 200, json!({ "ok": true, "data": ctx }));
+                }
+                None => respond_json(req, &origin, 400, json!({ "error": "尚未建立文档索引，请先调用 /office/index/build" })),
             }
         }
         (Method::Post, "/office/jump") => {
@@ -983,6 +1047,7 @@ fn main() {
         llama: Arc::new(Mutex::new(LlamaState::default())),
         refs: Mutex::new(Vec::new()),
         ws: Mutex::new(WorkspaceState::default()),
+        active_index: Mutex::new(None),
     });
 
     // Spawn pure-Rust native frameless WebView2 sidebar (pre-warmed hidden for <1ms Alt+K)

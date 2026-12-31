@@ -265,3 +265,18 @@ pub fn clipboard_image_as_data_url() -> Result<(String, String), String> {
     let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
     Ok((format!("data:{};base64,{}", mime, b64), src))
 }
+
+#[cfg(not(windows))]
+pub fn ocr_file_native(_path: &Path, _source_kind: &str) -> Result<Value, String> {
+    Err("Windows WinRT OCR only".into())
+}
+
+#[cfg(not(windows))]
+pub fn ocr_clipboard_native() -> Result<Value, String> {
+    Err("Windows WinRT OCR only".into())
+}
+
+#[cfg(not(windows))]
+pub fn clipboard_image_as_data_url() -> Result<(String, String), String> {
+    Err("Windows clipboard only".into())
+}

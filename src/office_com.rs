@@ -503,7 +503,71 @@ mod imp {
         Ok(json!({ "ok": true, "added": added }))
     }
 
+    pub fn office_build_active_index() -> Result<crate::doc_index::DocIndex, String> {
+        let _com = ComScope::enter();
+        let word = get_word_app().ok_or_else(|| "未检测到正在运行的 Word / WPS".to_string())?;
+        let doc = get_prop_obj(&word, "ActiveDocument")?;
+        let title = get_prop(&doc, "Name").map(|v| var_to_string(&v)).unwrap_or_default();
+        let full_name = get_prop(&doc, "FullName").map(|v| var_to_string(&v)).unwrap_or_default();
+        let saved = get_prop(&doc, "Saved").map(|v| var_to_bool(&v)).unwrap_or(false);
+
+        // Fast path 1 (~11ms): direct disk OOXML parse for saved .docx
+        if saved && full_name.to_ascii_lowercase().ends_with(".docx") {
+            let p = std::path::Path::new(&full_name);
+            if p.is_file() {
+                if let Ok(idx) = crate::doc_index::DocIndex::from_docx_path(p) {
+                    return Ok(idx);
+                }
+            }
+        }
+        // Fast path 2 (~150ms): single COM read of ActiveDocument.WordOpenXML (works for unsaved edits & .doc)
+        if let Ok(xml_var) = get_prop(&doc, "WordOpenXML") {
+            let xml = var_to_string(&xml_var);
+            if xml.contains("<w:body") {
+                if let Ok(idx) = crate::doc_index::DocIndex::from_ooxml_xml(&title, &xml) {
+                    return Ok(idx);
+                }
+            }
+        }
+        Err("无法通过 OOXML 快速导出当前文档".into())
+    }
+
     pub fn office_audit_active_word() -> Result<Value, String> {
+        // Try fast OOXML DocIndex path first (~15ms vs ~11,000ms COM loop)
+        if let Ok(idx) = office_build_active_index() {
+            let paragraphs: Vec<(i32, String)> = idx
+                .paragraphs
+                .iter()
+                .map(|p| (p.paragraph_index as i32, p.text.clone()))
+                .collect();
+            let tables: Vec<Vec<Vec<String>>> = idx.tables.iter().map(|t| t.grid.clone()).collect();
+            let table_summaries: Vec<Value> = idx
+                .tables
+                .iter()
+                .map(|t| {
+                    json!({
+                        "index": t.table_index,
+                        "rows": t.rows,
+                        "cols": t.cols,
+                        "preview": t.preview
+                    })
+                })
+                .collect();
+            let req = AuditReq {
+                text: String::new(),
+                paragraphs: paragraphs.clone(),
+                tables,
+            };
+            let mut res = run_deterministic_audit(&req);
+            res["document"] = json!(idx.doc_name);
+            res["docName"] = json!(idx.doc_name);
+            res["paragraphCount"] = json!(paragraphs.len());
+            res["tableSummaries"] = json!(table_summaries);
+            res["indexStats"] = idx.summary_json();
+            res["fastPath"] = json!("ooxml-index");
+            return Ok(res);
+        }
+
         let _com = ComScope::enter();
         let word = get_word_app().ok_or_else(|| "未检测到正在运行的 Word / WPS".to_string())?;
         let doc = get_prop_obj(&word, "ActiveDocument")?;
@@ -997,11 +1061,16 @@ mod imp {
 
 #[cfg(windows)]
 pub use imp::{
-    office_add_comments, office_audit_active_word, office_batch_fix, office_excel_read_selection,
-    office_excel_set_formula, office_inline_fix, office_insert_table, office_jump,
-    office_ppt_read_slide, office_ppt_set_notes, office_read_paragraphs, office_read_table,
-    office_replace, office_status, office_undo,
+    office_add_comments, office_audit_active_word, office_batch_fix, office_build_active_index,
+    office_excel_read_selection, office_excel_set_formula, office_inline_fix, office_insert_table,
+    office_jump, office_ppt_read_slide, office_ppt_set_notes, office_read_paragraphs,
+    office_read_table, office_replace, office_status, office_undo,
 };
+
+#[cfg(not(windows))]
+pub fn office_build_active_index() -> Result<crate::doc_index::DocIndex, String> {
+    Err("Windows only (use path parameter on Linux)".into())
+}
 
 #[cfg(not(windows))]
 pub fn office_status() -> Value { json!({ "active": false, "host": "none" }) }
