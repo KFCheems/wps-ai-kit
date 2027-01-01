@@ -652,6 +652,146 @@ impl DocIndex {
         })
     }
 
+    /// Deterministic 0ms Financial & Cross-Table Precision Verifier:
+    /// 1. Same-paragraph Chinese Uppercase RMB vs Arabic RMB mismatch check
+    /// 2. Structured Table column sum check (明细累加 vs 合计/总计/小计)
+    /// 3. Cross-document Project/Contract code conflict check
+    pub fn audit_precision_issues(&self) -> Vec<Value> {
+        let mut issues: Vec<Value> = Vec::new();
+
+        // 1. Uppercase vs Arabic RMB consistency per paragraph
+        for p in &self.paragraphs {
+            if let (Some((cn_str, cn_val)), Some((ar_str, ar_val))) =
+                (extract_cn_rmb_uppercase(&p.text), extract_arabic_rmb(&p.text))
+            {
+                let diff = (cn_val - ar_val).abs();
+                if diff > 0.01 {
+                    issues.push(json!({
+                        "severity": "error",
+                        "category": "rmb",
+                        "categoryLabel": "金额大小写不符",
+                        "kind": "data",
+                        "paragraphIndex": p.paragraph_index,
+                        "tableIndex": 0,
+                        "quote": cn_str,
+                        "context": clip_chars(&p.text, 64),
+                        "message": format!("大写金额（¥{:.2}）与小写金额（{} = ¥{:.2}）差额 ¥{:.2}", cn_val, ar_str, ar_val, diff),
+                        "suggestion": format!("请核对并统一金额，避免合同结算争议（差额 ¥{:.2}）", diff),
+                        "fixable": false,
+                        "replacement": ""
+                    }));
+                }
+            }
+        }
+
+        // 2. Structured Table column sum verification (合计 / 总计 / 小计)
+        for t in &self.tables {
+            if t.grid.len() < 3 {
+                continue;
+            }
+            for (r_idx, row) in t.grid.iter().enumerate().skip(1) {
+                let row_label = row.first().map(|s| s.trim()).unwrap_or("");
+                let is_total_row = row.iter().take(2).any(|c| {
+                    let s = c.trim();
+                    s.contains("合计") || s.contains("总计") || s.contains("总价") || s.contains("小计")
+                });
+                if !is_total_row {
+                    continue;
+                }
+                let cols = row.len();
+                for c_idx in 1..cols {
+                    let hdr = t.headers.get(c_idx).map(|s| s.as_str()).unwrap_or("");
+                    let is_money_col = hdr.contains("金额")
+                        || hdr.contains("总价")
+                        || hdr.contains("单价")
+                        || hdr.contains("费用")
+                        || hdr.contains("合计")
+                        || hdr.contains("数量")
+                        || row[c_idx].contains('¥')
+                        || row[c_idx].contains('￥');
+                    if !is_money_col {
+                        continue;
+                    }
+                    let stated = match parse_cell_number(&row[c_idx]) {
+                        Some(v) => v,
+                        None => continue,
+                    };
+                    let mut sum = 0.0_f64;
+                    let mut count = 0usize;
+                    for prev_r in 1..r_idx {
+                        // Stop summing if we hit an earlier subtotal row
+                        if t.grid[prev_r]
+                            .iter()
+                            .take(2)
+                            .any(|c| c.contains("小计") || c.contains("合计") || c.contains("总计"))
+                        {
+                            sum = 0.0;
+                            count = 0;
+                            continue;
+                        }
+                        if let Some(cell) = t.grid[prev_r].get(c_idx) {
+                            if let Some(v) = parse_cell_number(cell) {
+                                sum += v;
+                                count += 1;
+                            }
+                        }
+                    }
+                    if count >= 2 {
+                        let diff = (sum - stated).abs();
+                        if diff > 0.01 {
+                            let col_name = if hdr.is_empty() { format!("第{}列", c_idx + 1) } else { hdr.to_string() };
+                            issues.push(json!({
+                                "severity": "error",
+                                "category": "table_sum",
+                                "categoryLabel": "表格合计不符",
+                                "kind": "data",
+                                "paragraphIndex": 0,
+                                "tableIndex": t.table_index,
+                                "quote": row[c_idx].trim(),
+                                "context": format!("表 {}「{}」行 · {} 列：明细 {} 项累加 {:.2} ≠ 表内合计 {}", t.table_index, if row_label.is_empty() { "合计" } else { row_label }, col_name, count, sum, row[c_idx].trim()),
+                                "message": format!("表 {}「{}」列明细累加（{:.2}）与表内合计（{:.2}）相差 {:.2}", t.table_index, col_name, sum, stated, diff),
+                                "suggestion": format!("建议核对表 {} 明细行并将合计修正为 {:.2}", t.table_index, sum),
+                                "fixable": false,
+                                "replacement": ""
+                            }));
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Cross-document Project/Contract code conflict check
+        let mut seen_codes: Vec<(String, usize, String)> = Vec::new();
+        for p in &self.paragraphs {
+            if let Some(code) = extract_project_code(&p.text) {
+                if !seen_codes.iter().any(|(c, _, _)| c == &code) {
+                    seen_codes.push((code, p.paragraph_index, clip_chars(&p.text, 54)));
+                }
+            }
+        }
+        if seen_codes.len() >= 2 {
+            let first = &seen_codes[0];
+            for other in seen_codes.iter().skip(1) {
+                issues.push(json!({
+                    "severity": "error",
+                    "category": "code_conflict",
+                    "categoryLabel": "编号前后冲突",
+                    "kind": "data",
+                    "paragraphIndex": other.1,
+                    "tableIndex": 0,
+                    "quote": other.0,
+                    "context": other.2,
+                    "message": format!("第 {} 段编号「{}」与第 {} 段「{}」不一致", other.1, other.0, first.1, first.0),
+                    "suggestion": format!("请核对全文项目/合同编号并统一为「{}」或「{}」", first.0, other.0),
+                    "fixable": false,
+                    "replacement": ""
+                }));
+            }
+        }
+
+        issues
+    }
+
     pub fn summary_json(&self) -> Value {
         json!({
             "docName": self.doc_name,
@@ -1170,6 +1310,225 @@ fn clip_chars(s: &str, max: usize) -> String {
 }
 
 // ============================================================================
+// Deterministic Financial RMB & Table Sum Parsers
+// ============================================================================
+
+/// Parse Chinese uppercase RMB amount (e.g. `壹拾贰万伍仟叁佰肆拾元伍角陆分`, `伍拾万元整`) into exact f64.
+pub fn parse_cn_rmb_uppercase(s: &str) -> Option<f64> {
+    let digit = |c: char| -> Option<f64> {
+        match c {
+            '零' | '〇' => Some(0.0),
+            '壹' => Some(1.0),
+            '贰' | '貳' => Some(2.0),
+            '叁' | '參' => Some(3.0),
+            '肆' => Some(4.0),
+            '伍' => Some(5.0),
+            '陆' | '陸' => Some(6.0),
+            '柒' => Some(7.0),
+            '捌' => Some(8.0),
+            '玖' => Some(9.0),
+            _ => None,
+        }
+    };
+    let mut total = 0.0_f64;
+    let mut section = 0.0_f64;
+    let mut num = 0.0_f64;
+    let mut has_num = false;
+    let mut any_digit = false;
+
+    for ch in s.chars() {
+        if let Some(d) = digit(ch) {
+            num = d;
+            has_num = true;
+            any_digit = true;
+        } else {
+            match ch {
+                '拾' => {
+                    let v = if has_num { num } else { 1.0 };
+                    section += v * 10.0;
+                    num = 0.0;
+                    has_num = false;
+                    any_digit = true;
+                }
+                '佰' => {
+                    section += num * 100.0;
+                    num = 0.0;
+                    has_num = false;
+                }
+                '仟' => {
+                    section += num * 1000.0;
+                    num = 0.0;
+                    has_num = false;
+                }
+                '万' | '萬' => {
+                    section += num;
+                    if section == 0.0 && any_digit {
+                        section = 1.0;
+                    }
+                    total += section * 10_000.0;
+                    section = 0.0;
+                    num = 0.0;
+                    has_num = false;
+                }
+                '亿' | '億' => {
+                    section += num;
+                    total += section * 100_000_000.0;
+                    section = 0.0;
+                    num = 0.0;
+                    has_num = false;
+                }
+                '元' | '圆' | '圓' => {
+                    total += section + num;
+                    section = 0.0;
+                    num = 0.0;
+                    has_num = false;
+                }
+                '角' => {
+                    total += num * 0.1;
+                    num = 0.0;
+                    has_num = false;
+                }
+                '分' => {
+                    total += num * 0.01;
+                    num = 0.0;
+                    has_num = false;
+                }
+                '整' | '正' => {}
+                _ => {}
+            }
+        }
+    }
+    total += section + num;
+    if any_digit && total > 0.0 {
+        Some((total * 100.0).round() / 100.0)
+    } else {
+        None
+    }
+}
+
+fn extract_cn_rmb_uppercase(text: &str) -> Option<(String, f64)> {
+    let is_cn_rmb_char = |c: char| {
+        matches!(
+            c,
+            '零' | '壹' | '贰' | '貳' | '叁' | '參' | '肆' | '伍' | '陆' | '陸' | '柒' | '捌' | '玖'
+                | '拾' | '佰' | '仟' | '万' | '萬' | '亿' | '億' | '元' | '圆' | '圓' | '角' | '分' | '整' | '正'
+        )
+    };
+    let mut buf = String::new();
+    for ch in text.chars() {
+        if is_cn_rmb_char(ch) {
+            buf.push(ch);
+        } else {
+            if buf.chars().count() >= 3 && (buf.contains('元') || buf.contains('圆') || buf.contains('万')) {
+                if let Some(v) = parse_cn_rmb_uppercase(&buf) {
+                    return Some((buf, v));
+                }
+            }
+            buf.clear();
+        }
+    }
+    if buf.chars().count() >= 3 && (buf.contains('元') || buf.contains('圆') || buf.contains('万')) {
+        if let Some(v) = parse_cn_rmb_uppercase(&buf) {
+            return Some((buf, v));
+        }
+    }
+    None
+}
+
+fn extract_arabic_rmb(text: &str) -> Option<(String, f64)> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let is_sym = chars[i] == '¥' || chars[i] == '￥';
+        if is_sym || chars[i].is_ascii_digit() {
+            let start = i;
+            if is_sym {
+                i += 1;
+                while i < chars.len() && chars[i].is_whitespace() {
+                    i += 1;
+                }
+            }
+            let mut num_s = String::new();
+            while i < chars.len() && (chars[i].is_ascii_digit() || chars[i] == ',' || chars[i] == '.') {
+                if chars[i] != ',' {
+                    num_s.push(chars[i]);
+                }
+                i += 1;
+            }
+            let mut mult = 1.0_f64;
+            let mut has_unit = is_sym;
+            if i < chars.len() && chars[i] == '万' {
+                mult = 10_000.0;
+                has_unit = true;
+                i += 1;
+                if i < chars.len() && chars[i] == '元' {
+                    i += 1;
+                }
+            } else if i < chars.len() && chars[i] == '元' {
+                has_unit = true;
+                i += 1;
+            }
+            if has_unit && !num_s.is_empty() {
+                if let Ok(v) = num_s.parse::<f64>() {
+                    let val = ((v * mult) * 100.0).round() / 100.0;
+                    if val > 0.0 {
+                        let raw: String = chars[start..i].iter().collect();
+                        return Some((raw, val));
+                    }
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_cell_number(cell: &str) -> Option<f64> {
+    let s = cell.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some((_, v)) = extract_arabic_rmb(s) {
+        return Some(v);
+    }
+    let clean: String = s
+        .chars()
+        .filter(|c| c.is_ascii_digit() || *c == '.' || *c == '-')
+        .collect();
+    if clean.is_empty() || clean == "-" || clean == "." {
+        return None;
+    }
+    clean.parse::<f64>().ok()
+}
+
+fn extract_project_code(text: &str) -> Option<String> {
+    let anchor = text.find("项目编号").or_else(|| text.find("合同编号"))?;
+    let rest = &text[anchor..];
+    let mut started = false;
+    let mut code = String::new();
+    for ch in rest.chars().skip(4) {
+        if !started {
+            if ch.is_ascii_alphanumeric() {
+                started = true;
+                code.push(ch);
+            } else if ch == '。' || ch == '，' || ch == '\n' {
+                break;
+            }
+        } else if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '/' {
+            code.push(ch);
+        } else {
+            break;
+        }
+    }
+    if code.len() >= 5 && !code.to_ascii_uppercase().contains("XX") && code.chars().any(|c| c.is_ascii_digit()) {
+        Some(code)
+    } else {
+        None
+    }
+}
+
+// ============================================================================
 // Unit & Performance Benchmark Tests (Run cleanly on Linux via `cargo test`)
 // ============================================================================
 
@@ -1279,5 +1638,44 @@ mod tests {
             search_us,
             saved_pct
         );
+    }
+
+    #[test]
+    fn golden_financial_rmb_and_table_sum_precision() {
+        assert_eq!(parse_cn_rmb_uppercase("壹拾贰万伍仟元整"), Some(125_000.0));
+        assert_eq!(parse_cn_rmb_uppercase("捌万零伍佰元伍角陆分"), Some(80_500.56));
+        assert_eq!(parse_cn_rmb_uppercase("叁佰贰拾万元整"), Some(3_200_000.0));
+        assert_eq!(parse_cn_rmb_uppercase("壹亿零贰拾万元整"), Some(100_200_000.0));
+
+        let raw_paras = vec![
+            (1, "Normal".into(), "项目编号：DH-2026-009，合同总价人民币壹拾贰万伍仟元整（¥125,000.00）。".into()),
+            (2, "Normal".into(), "补充条款：费用人民币壹拾贰万伍仟元整，小写¥120,000.00。".into()),
+            (3, "Normal".into(), "附件说明：本项目编号：DH-2026-010 须同步归档。".into()),
+        ];
+        let raw_tables = vec![
+            (3, vec![
+                vec!["序号".into(), "服务名称".into(), "含税金额".into()],
+                vec!["1".into(), "基础体检".into(), "¥40,000.00".into()],
+                vec!["2".into(), "深度筛查".into(), "¥35,000.00".into()],
+                vec!["合计".into(), "".into(), "¥80,000.00".into()],
+            ]),
+            (3, vec![
+                vec!["序号".into(), "服务名称".into(), "含税金额".into()],
+                vec!["1".into(), "基础体检".into(), "¥40,000.00".into()],
+                vec!["2".into(), "深度筛查".into(), "¥35,000.00".into()],
+                vec!["合计".into(), "".into(), "¥75,000.00".into()],
+            ]),
+        ];
+
+        let idx = DocIndex::build_from_parts("财务核验测试.docx", raw_paras, raw_tables);
+        let issues = idx.audit_precision_issues();
+
+        // Expect exactly 3 precision errors: 1 RMB mismatch (para 2), 1 table sum mismatch (table 1), 1 code conflict (para 3)
+        // Table 2 sums cleanly (40000+35000=75000) and Para 1 matches (125000==125000) -> zero false positives!
+        assert_eq!(issues.len(), 3, "Expected 3 precision issues, got: {:?}", issues);
+        assert!(issues.iter().any(|i| i["category"] == "rmb" && i["paragraphIndex"] == 2));
+        assert!(issues.iter().any(|i| i["category"] == "table_sum" && i["tableIndex"] == 1));
+        assert!(issues.iter().any(|i| i["category"] == "code_conflict" && i["paragraphIndex"] == 3));
+        println!("PRECISION_OK: caught 3/3 financial & code defects with 0 false positives");
     }
 }

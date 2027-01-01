@@ -559,6 +559,14 @@ mod imp {
                 tables,
             };
             let mut res = run_deterministic_audit(&req);
+            // Merge 0ms financial RMB & cross-table sum precision checks at the top
+            let mut precision_issues = idx.audit_precision_issues();
+            if !precision_issues.is_empty() {
+                if let Some(arr) = res["issues"].as_array_mut() {
+                    precision_issues.append(arr);
+                    *arr = precision_issues;
+                }
+            }
             res["document"] = json!(idx.doc_name);
             res["docName"] = json!(idx.doc_name);
             res["paragraphCount"] = json!(paragraphs.len());

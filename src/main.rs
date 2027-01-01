@@ -561,13 +561,44 @@ fn handle_request(mut req: Request, state: Arc<AppState>) {
                 }
             };
             let mut refs_snap = state.refs.lock().unwrap().clone();
-            let at_ctx = {
+            let mut at_ctx = {
                 let ws_g = state.ws.lock().unwrap();
                 refs_snap.extend(ws_g.docs.clone());
                 retrieve_at_mentions(&ws_g, &format!("{} {}", ai_req.prompt, ai_req.text), 2400)
             };
+            // Grounded 2-stage DocIndex injection for whole-document Q&A (saves ~90-96% tokens)
+            let mut idx_meta: Option<(f64, usize)> = None;
+            if ai_req.task != "rewrite" && ai_req.text.trim().is_empty() && !ai_req.prompt.trim().is_empty() {
+                let mut guard = state.active_index.lock().unwrap();
+                if guard.is_none() {
+                    if let Ok(built) = office_com::office_build_active_index() {
+                        *guard = Some(built);
+                    }
+                }
+                if let Some(idx) = guard.as_ref() {
+                    let grounded = idx.build_grounded_context(&ai_req.prompt, 3200);
+                    if let Some(ctx_str) = grounded["context"].as_str() {
+                        if !at_ctx.is_empty() {
+                            at_ctx.push_str("\n\n");
+                        }
+                        at_ctx.push_str(ctx_str);
+                        at_ctx.push_str("\n请严格基于以上带方括号坐标（如 [P229]、[T6]）的证据作答，并在每条结论末尾保留对应坐标标签，方便用户一键跳转核验。");
+                        idx_meta = Some((
+                            grounded["tokenSavedPct"].as_f64().unwrap_or(0.0),
+                            grounded["hitCount"].as_u64().unwrap_or(0) as usize,
+                        ));
+                    }
+                }
+            }
             match run_ai_sync(&state.root_dir, &state.llama, &refs_snap, &at_ctx, &ai_req) {
-                Ok(v) => respond_json(req, &origin, 200, v),
+                Ok(mut v) => {
+                    if let Some((saved, hits)) = idx_meta {
+                        v["indexUsed"] = json!(true);
+                        v["tokenSavedPct"] = json!(saved);
+                        v["hitCount"] = json!(hits);
+                    }
+                    respond_json(req, &origin, 200, v);
+                }
                 Err(e) => respond_json(req, &origin, 500, json!({ "error": e })),
             }
         }
@@ -914,8 +945,29 @@ fn handle_request(mut req: Request, state: Arc<AppState>) {
             let quote = body["quote"].as_str().or_else(|| body["find"].as_str()).unwrap_or("");
             let replacement = body["replacement"].as_str().or_else(|| body["replace"].as_str()).unwrap_or("");
             let track = body["trackChanges"].as_bool().unwrap_or(true);
+            let expected_hash = body["expectedHash"].as_u64();
+            if para_idx > 0 && expected_hash.is_some() {
+                let guard = state.active_index.lock().unwrap();
+                if let Some(idx) = guard.as_ref() {
+                    if let Err(e) = idx.verify_anchor(para_idx as usize, expected_hash, quote) {
+                        respond_json(req, &origin, 409, json!({ "error": e }));
+                        return;
+                    }
+                }
+            }
             match office_com::office_inline_fix(para_idx, quote, replacement, track) {
-                Ok(v) => respond_json(req, &origin, 200, v),
+                Ok(v) => {
+                    if para_idx > 0 {
+                        let mut guard = state.active_index.lock().unwrap();
+                        if let Some(idx) = guard.as_mut() {
+                            if let Some(old) = idx.paragraphs.iter().find(|p| p.paragraph_index == para_idx as usize).map(|p| p.text.clone()) {
+                                let updated = old.replacen(quote, replacement, 1);
+                                let _ = idx.update_paragraph(para_idx as usize, &updated);
+                            }
+                        }
+                    }
+                    respond_json(req, &origin, 200, v);
+                }
                 Err(e) => respond_json(req, &origin, 500, json!({ "error": e })),
             }
         }

@@ -464,6 +464,36 @@
     }
   }
 
+  // Render AI response with clickable [P123] / [T6] / [T6:R2:C4] coordinate pills
+  function setAiMessageHtml(bodyEl, rawText, idxMeta = null) {
+    bodyEl.dataset.rawText = rawText || '';
+    const escaped = escHtml(rawText || '');
+    const withCites = escaped.replace(/\[(P(\d+)|T(\d+)(?::R\d+)?(?::C\d+)?)\]/g, (_m, full, pNum, tNum) => {
+      if (pNum) {
+        return `<button type="button" class="cite-pill" data-p="${pNum}" title="跳转到第 ${pNum} 段">第 ${pNum} 段</button>`;
+      }
+      if (tNum) {
+        return `<button type="button" class="cite-pill" data-t="${tNum}" title="跳转到表 ${tNum}">表 ${tNum}</button>`;
+      }
+      return escHtml(full);
+    });
+    const badgeHtml = idxMeta && idxMeta.indexUsed
+      ? `<div class="idx-badge">索引取证 · 省 ${idxMeta.tokenSavedPct || 0}% Token</div>\n`
+      : '';
+    bodyEl.innerHTML = badgeHtml + withCites;
+    bodyEl.querySelectorAll('.cite-pill').forEach((btn) => {
+      btn.onclick = () => {
+        const p = Number(btn.dataset.p || 0);
+        const t = Number(btn.dataset.t || 0);
+        jumpToOffice(p, t, '');
+      };
+    });
+  }
+
+  function getMsgPlainText(bodyEl) {
+    return bodyEl.dataset.rawText || bodyEl.textContent || '';
+  }
+
   // Chat & AI Rewrite
   function appendMsg(role, text, isRewrite = false) {
     $('pulseCard').classList.add('compact');
@@ -471,6 +501,7 @@
     div.className = 'msg ' + role;
     const body = document.createElement('div');
     body.className = 'msg-body';
+    body.dataset.rawText = text || '';
     body.textContent = text;
     div.appendChild(body);
 
@@ -486,7 +517,7 @@
           const tb = document.createElement('button');
           tb.className = 'tone-pill';
           tb.textContent = lbl;
-          tb.onclick = () => runAi(p, body.textContent, true);
+          tb.onclick = () => runAi(p, getMsgPlainText(body), true);
           tones.appendChild(tb);
         });
         div.appendChild(tones);
@@ -501,7 +532,7 @@
       bWrite.onclick = async () => {
         bWrite.disabled = true;
         try {
-          await api('/office/replace', { text: body.textContent, trackChanges: true });
+          await api('/office/replace', { text: getMsgPlainText(body), trackChanges: true });
           bWrite.textContent = '已写回';
           const bUndo = document.createElement('button');
           bUndo.className = 'btn sm';
@@ -528,7 +559,7 @@
       bCom.textContent = '加批注';
       bCom.onclick = async () => {
         try {
-          await api('/office/comment', { quote: state.selection.slice(0, 30), comment: body.textContent });
+          await api('/office/comment', { quote: state.selection.slice(0, 30), comment: getMsgPlainText(body) });
           toast('已插入批注');
         } catch (e) { toast('批注失败: ' + e.message); }
       };
@@ -537,7 +568,7 @@
       bCopy.className = 'btn sm';
       bCopy.textContent = '复制';
       bCopy.onclick = () => {
-        navigator.clipboard.writeText(body.textContent).then(() => toast('已复制'));
+        navigator.clipboard.writeText(getMsgPlainText(body)).then(() => toast('已复制'));
       };
 
       tools.appendChild(bWrite);
@@ -559,14 +590,14 @@
     const aiBody = appendMsg('ai', '思考中...', isRewrite);
 
     try {
-      const useAgent = state.mode === 'agent' || (state.mode === 'auto' && !src && /全[文表]|第\d+段|核对|统计|汇总/.test(promptText));
+      const useAgent = state.mode === 'agent';
       if (useAgent) {
         const res = await api('/agent/turn', {
           prompt: promptText,
           docName: state.docName,
           selection: src,
         });
-        aiBody.textContent = res.reply || res.text || '已完成';
+        setAiMessageHtml(aiBody, res.reply || res.text || '已完成', null);
       } else {
         const res = await api('/ai', {
           task: isRewrite ? 'rewrite' : 'custom',
@@ -576,7 +607,7 @@
           doc_outline: state.docName,
           use_refs: false,
         });
-        aiBody.textContent = res.text || '无返回内容';
+        setAiMessageHtml(aiBody, res.text || '无返回内容', res);
       }
       $('workScroll').scrollTop = $('workScroll').scrollHeight;
     } catch (e) {
